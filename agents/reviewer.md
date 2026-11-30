@@ -48,6 +48,11 @@ Questions
 - <question> Proposed answer: <...>. If nobody answers: <...>.
 (only when you have a question)
 
+(with the verdict QUESTION, end with the main question in three lines in Bulgarian, one short sentence each, for example:)
+ВЪПРОС: Да приема ли празен ChartModule, защото К1 го иска, а задачата не казва какво има в него?
+ПРЕДЛАГАМ: Да, празен, без логика.
+БЕЗ ОТГОВОР: Ревюто стои и PR-ът не се слива.
+
 Paths are relative to the repo root; the line is the line in the file after the change. Severities, from highest to lowest:
 - blocking: the diff changes what it may not change: a test or etalon it was not asked to change, or a file outside the task's scope.
 - critical: a wrong result that would reach a client, a VAT return or the agents' own process: a check of the task not met, a wrong VAT cell, arithmetic on money outside packages/domain/money.

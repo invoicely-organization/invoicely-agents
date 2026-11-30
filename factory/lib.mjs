@@ -102,6 +102,55 @@ export function minutesBetween(start, end) {
   return Math.round((end - start) / 60000);
 }
 
+// --- Questions to Yoan (INV-95) ---
+
+// An agent ends its question with three lines in Bulgarian, one sentence each. The last line of each label counts:
+// the agent's own lines come after anything it quoted.
+const QUESTION_LABELS = { question: 'ВЪПРОС', propose: 'ПРЕДЛАГАМ', noAnswer: 'БЕЗ ОТГОВОР' };
+export function questionLines(report) {
+  const lines = (report ?? '').split('\n');
+  const found = {};
+  for (const [key, label] of Object.entries(QUESTION_LABELS)) {
+    const pattern = new RegExp(`^[\\s>*_-]*${label}:[*_]*\\s*(.*?)\\s*$`);
+    const text = lines.map((l) => pattern.exec(l)?.[1]).filter((t) => t !== undefined).at(-1);
+    if (!text) return null;
+    found[key] = text;
+  }
+  return found;
+}
+
+// The question comment: the three lines on top, the whole report folded in "Подробности" below them.
+export function questionBody({ mention = '', question, propose, noAnswer, report = '' }) {
+  const head = [
+    `${mention ? `${mention} ` : ''}**Въпрос:** ${question}`,
+    `**Предлагам:** ${propose}`,
+    `**Без отговор:** ${noAnswer}`,
+    'Отговори тук с "да", "не" или с друго.',
+  ].join('\n');
+  const details = (report ?? '').trim();
+  return details ? `${head}\n\n+++ Подробности\n\n${details}\n\n+++` : head;
+}
+
+export const QUESTION_RETRY_MESSAGE = [
+  'Your question did not reach Yoan: your report does not end with the three lines he reads on his phone.',
+  'Keep your report, and end your final message with these three lines in Bulgarian, one short sentence each, each on its own line, then the same RESULT line:',
+  'ВЪПРОС: <the question, answerable with "да" or "не" where possible>',
+  'ПРЕДЛАГАМ: <your proposed answer>',
+  'БЕЗ ОТГОВОР: <what happens if nobody answers>',
+].join('\n');
+
+// What the runner does with an agent's question: the comment for Yoan, or, the first time the three lines are
+// missing, one more run of the same agent with an instruction to add them.
+export function questionStep({ report, retried = false, mention = '', noAnswer = 'задачата стои.' }) {
+  const lines = questionLines(report);
+  if (lines) return { action: 'ask', body: questionBody({ mention, ...lines, report }) };
+  if (!retried) return { action: 'retry', message: QUESTION_RETRY_MESSAGE };
+  return {
+    action: 'ask',
+    body: questionBody({ mention, question: 'агентът спря без ясен въпрос', propose: 'прочети "Подробности" и пиши тук какво да направи.', noAnswer, report }),
+  };
+}
+
 // --- GitHub ---
 
 // The review check, also when it comes from the shared workflow ("review / review").

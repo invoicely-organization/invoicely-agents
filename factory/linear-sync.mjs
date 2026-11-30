@@ -58,9 +58,10 @@ export function planFromReady(readyIssues, known) {
   return { add, wait };
 }
 
-// Yoan's answer after the runner's question: his comments newer than the question.
+// Yoan's answer after the runner's question: his comments newer than the question. "Въпрос" starts an agent's
+// question (INV-95), which the runner posts as Yoan when the app has no credentials.
 export function answerAfter(comments, yoanId, since) {
-  const runner = /^(\[@[^\]]*\]\([^)]*\)\s*)?\*\*(Чака|Готово|Слято|Грешка|Спрян)/;
+  const runner = /^(\[@[^\]]*\]\([^)]*\)\s*)?\*\*(Чака|Въпрос|Готово|Слято|Грешка|Спрян)/;
   const answers = (comments ?? [])
     .filter((c) => c.user?.id === yoanId && Date.parse(c.createdAt) > Date.parse(since) && !runner.test(c.body ?? ''))
     .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));

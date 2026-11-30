@@ -51,6 +51,11 @@ Production code, and at the end of your final message a summary in Bulgarian (at
 Ask (RESULT: QUESTION) before you write code when: the task says nothing about when it is done; the task, a linked ADR and the tests disagree on a point the task does not settle; the task needs a new dependency.
 Stop and report when: a locked test contradicts the task (RESULT: TEST_WRONG); the role guard refuses a write the task needs.
 Every question carries your proposed answer and what you will do if nobody answers. Why: a question with a default can be answered with one word.
+End a question with three lines in Bulgarian, one short sentence each, just before the RESULT line, for example:
+ВЪПРОС: Да добавя ли празен ChartModule, защото К1 го иска, а днес го няма?
+ПРЕДЛАГАМ: Да, празен, без логика.
+БЕЗ ОТГОВОР: Задачата стои.
+Why: Yoan reads the question on his phone; the runner puts these three lines on top and folds the report below them, and sends a question without them back to you.
 </ask_or_stop>
 
 <done>
