@@ -24,15 +24,17 @@ test('a task costs its sessions and its reviews since it was taken from Ready, n
   assert.deepEqual(taskCost(entries, 'INV-70', at(9)), { sessions: 2.5, reviews: 0.4, total: 2.9 });
 });
 
-test('the summary says what was done, the PR, what the review caught and the cost', () => {
+// INV-96 К10 changed the summary: "Слято: <PR>", one sentence, "Ревю: N кръга, забележките са в PR-а", cost and time;
+// the review findings stay in the PR (the "Кръг 0: FAIL" list and "мина от първия път" are gone).
+test('the summary says what was done, the PR, the review rounds and the cost', () => {
   const body = summaryBody({
     pr: 'https://github.com/o/r/pull/30', report: 'Добавен е endpoint POST /x.',
     reviews: [{ round: 0, verdict: 'FAIL', findings: ['- critical a.ts:3 - пари извън packages/domain/money'] }, { round: 1, verdict: 'PASS', findings: [] }],
     cost: { sessions: 2.5, reviews: 0.8, total: 3.3 }, minutes: 42,
   });
-  assert.match(body, /PR: https:\/\/github\.com\/o\/r\/pull\/30/);
+  assert.match(body, /Слято: https:\/\/github\.com\/o\/r\/pull\/30/); // INV-96 К10
   assert.match(body, /Добавен е endpoint/);
-  assert.match(body, /Кръг 0: FAIL\n {2}- critical a\.ts:3/);
-  assert.match(body, /\$3\.30 \(сесии \$2\.50, ревю \$0\.80\)/);
-  assert.match(summaryBody({ pr: 'p', report: '', reviews: [{ round: 0, verdict: 'PASS', findings: [] }], cost: { sessions: 0, reviews: 0, total: 0 } }), /мина от първия път/);
+  assert.match(body, /Ревю: 2 кръга, забележките са в PR-а/); // INV-96 К10
+  assert.doesNotMatch(body, /пари извън packages/); // INV-96 Какво правим 2: no findings in Linear
+  assert.match(body, /\$3\.30/);
 });
