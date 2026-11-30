@@ -84,6 +84,39 @@ test('check 1: once Yoan adds criteria the same task runs normally', () => {
   assert.deepEqual(fn('sessionGate')({ text: taskWith('## Как проверявам\n\n* x'), unreadable: [] }), { action: 'run' });
 });
 
+// --- INV-93 К7: the gate accepts the new "Критерии за приемане" section; "Как проверявам на staging" is not criteria ---
+
+// A task in the INV-82 template (INV-93 "Какво правим": the new sections), with the given criteria and staging sections.
+const newTemplateTask = (criteria, staging = '') =>
+  '# INV-94: Фирма по ЕИК\n\n## Защо\n\nСчетоводителят добавя "Фирма А ЕООД" (ЕИК 175074752) за под минута.\n\n' +
+  '## Какво правим\n\nФормата "Добави фирма".\n\n## Извън обхвата\n\n* Банковите сметки: INV-92.\n\n' +
+  `${criteria}${staging}## Готово е, когато\n\n* CI е зелен.\n\n+++ Agent notes\n\n* ADR-003 §3.\n\n+++`;
+const K1 = '* **К1.** Когато въведа ЕИК 175074753, тогава под полето пише "Невалиден ЕИК".\n\n';
+const STAGING = '## Как проверявам на staging\n\n1. "Добави фирма", ЕИК 175074753 (К1).\n\n';
+
+test('К7: a task with "## Критерии за приемане" and at least one criterion, and no "## Как проверявам", runs', () => {
+  const gate = fn('sessionGate');
+  assert.deepEqual(gate({ text: newTemplateTask(`## Критерии за приемане\n\n${K1}`) }), { action: 'run' }); // К7: връща run
+  assert.deepEqual(gate({ text: newTemplateTask(`## Критерии за приемане\n\n${K1}`, STAGING) }), { action: 'run' }); // К7 + INV-82 template: staging after the criteria
+});
+
+test('К7: a task with only "## Как проверявам на staging" (no criteria section) asks', () => {
+  const result = fn('sessionGate')({ text: newTemplateTask('', STAGING) });
+  assert.equal(result.action, 'ask'); // К7: "Как проверявам на staging" не се брои за критерии
+  assert.equal(typeof result.what, 'string'); // INV-71 contract: what is missing, for Yoan
+});
+
+test('К7: an empty "## Критерии за приемане" section asks, even when "## Как проверявам на staging" follows it', () => {
+  const gate = fn('sessionGate');
+  assert.equal(gate({ text: newTemplateTask('## Критерии за приемане\n\n') }).action, 'ask'); // К7: "с поне един критерий"
+  assert.equal(gate({ text: newTemplateTask('## Критерии за приемане\n\n', STAGING) }).action, 'ask'); // К7: staging steps are not criteria
+});
+
+test('К7: the interim form "## Как проверявам" with a "Критерии за приемане" subheading still runs', () => {
+  const text = newTemplateTask(`## Как проверявам\n\n**Критерии за приемане**\n\n${K1}`);
+  assert.deepEqual(fn('sessionGate')({ text }), { action: 'run' }); // INV-93 "Какво правим": the tasks rewritten on 30.11.2026
+});
+
 // --- check 4: a document that cannot be read stops the task with a question ---
 
 test('check 4: a linked document that cannot be read starts no session and the question names it', () => {
