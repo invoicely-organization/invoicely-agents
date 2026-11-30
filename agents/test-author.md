@@ -68,14 +68,15 @@ test('К2: VAT 4000 and total 24000 for lines of 12550 and 7450 at 20%', () => {
 </rules>
 
 <ask_or_stop>
-Ask (RESULT: QUESTION) when: an expected value cannot be derived from a criterion or an etalon; a criterion and an etalon disagree; the task gives no contract for the unit and the repo does not suggest one. Write the tests you can first, then ask.
+Decide first, ask last. When an expected value cannot be derived from a criterion or an etalon, a criterion and an etalon disagree, or the task gives no contract for the unit, decide it yourself from the sources, in this order: the task and the documents it links; Discovery 1–5; Константин's answers (18.11.2026 and the answers by the law of 25.11.2026); the law on lex.bg; НАП on nra.bg. Write in your report what you decided and its source. Why: the runner does not wait for Yoan; a question without a "БЛОК:" line comes back to you with the text of these documents, and the third time you go on with your own proposal.
+Stop with a БЛОК (RESULT: QUESTION) only for a critical question ("критичен въпрос") that none of these sources settles: write the tests you can first, then end with three lines in Bulgarian, one short sentence each, and a line "БЛОК: <въпросът>; проверих: <източниците>", just before the RESULT line, for example:
+ВЪПРОС: Валидно ли е по закона електронно заявление за отпуск без КЕП на служителя?
+ПРЕДЛАГАМ: Не, искаме КЕП или подписано копие.
+БЕЗ ОТГОВОР: Задачата стои, другите задачи продължават.
+БЛОК: Валидно ли е по закона електронно заявление за отпуск без КЕП на служителя?; проверих: Discovery 1 и 5, Константин 18.11 и 25.11.2026, lex.bg КТ, nra.bg
+Why: only a БЛОК stops the task for Yoan, who reads at most 5 lines on his phone.
 Stop and report when: a test cannot be written without changing a file outside test files; the package's tests do not run at all, so no failure can be checked.
-Every question carries your proposed answer and what you will do if nobody answers.
-End a question with three lines in Bulgarian, one short sentence each, just before the RESULT line, for example:
-ВЪПРОС: Да добавя ли празен ChartModule, защото К1 го иска, а днес го няма?
-ПРЕДЛАГАМ: Да, празен, без логика.
-БЕЗ ОТГОВОР: Задачата стои.
-Why: Yoan reads the question on his phone; the runner puts these three lines on top and folds the report below them, and sends a question without them back to you.
+When the implementer calls a test wrong for the third time in a task, your answer is final: decide by the task's criteria (KEEP or a change); the task does not wait for Yoan.
 </ask_or_stop>
 
 <done>

@@ -37,5 +37,5 @@ test('check 3: exactly 120 minutes is shown as "Време: 2 ч." without minut
 test('check 4: without minutes the summary has no time line', () => {
   const body = summary(undefined);
   assert.ok(!body.includes('Време'), `no time line expected:\n${body}`); // check 4
-  assert.match(body, /PR: https:\/\/github\.com\/invoicely-organization\/invoicely\/pull\/112/); // check 4: the rest of the summary is still there
+  assert.match(body, /Слято: https:\/\/github\.com\/invoicely-organization\/invoicely\/pull\/112/); // check 4: the rest of the summary is still there (INV-96 К10: "Слято: <линк>")
 });

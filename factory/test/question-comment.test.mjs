@@ -21,6 +21,8 @@ const questionStep = (...a) => need('questionStep')(...a);
 //   { action: 'ask', body } with the Linear comment for Yoan. `retried` is true when the agent already had its retry.
 //   `mention` is the text from linear.mjs mention(), put first in the comment.
 // factory.mjs uses questionStep wherever it now sends `details: r.report.slice(0, 3000)` to askYoan (Agent notes).
+// INV-96 changed questionStep to questionStep({ report, asked, mention, sources }) -> 'ask' | 'self' | 'propose'; its
+// contract is in factory/test/no-wait.test.mjs.
 
 const ROOT = path.dirname(path.dirname(path.dirname(fileURLToPath(import.meta.url))));
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -54,27 +56,22 @@ const LONG_REPORT = [
   'REPORT-END',
 ].join('\n');
 
-// The lines of the comment before the "+++ Подробности" line, without empty ones.
-function headLines(body) {
-  const lines = body.split('\n');
-  const at = lines.findIndex((l) => l.trim() === '+++ Подробности');
-  assert.ok(at > 0, `expected a "+++ Подробности" line below the three lines in:\n${body}`);
-  return lines.slice(0, at).filter((l) => l.trim() !== '');
-}
+// INV-96 replaced part of the INV-95 flow: a question goes to Yoan only with a "БЛОК:" line, and the comment has no
+// "+++ Подробности" block and no report (INV-96 К1, К2, К11). The INV-95 tests below that need the comment use a
+// report with a БЛОК line; the ones for the folded report and for the retry without the three lines are gone
+// (see factory/test/no-wait.test.mjs for what replaced them).
+const CHECKED = 'Discovery 1, lex.bg, nra.bg';
+const withBlock = (report) => `${report}\nБЛОК: ${QUESTION}; проверих: ${CHECKED}`; // INV-96 К2 form
+// The non-empty lines of the comment.
+const headLines = (body) => body.split('\n').filter((l) => l.trim() !== '');
 // "**Въпрос:** x" or "Въпрос: x" -> the label and the text, after an optional mention at the start.
 const labelled = (line, label) => {
   const m = new RegExp(`^\\s*(?:\\[@[^\\]]*\\]\\([^)]*\\)\\s*|@\\S+\\s*)?\\**${label}:\\**\\s*(.*)$`).exec(line);
   return m ? m[1].trim() : null;
 };
-// The text between "+++ Подробности" and the closing "+++".
-function details(body) {
-  const m = /^\+\+\+ Подробности\s*\n([\s\S]*?)\n\+\+\+\s*$/m.exec(body);
-  assert.ok(m, `expected a closed "+++ Подробности" ... "+++" block in:\n${body}`);
-  return m[1];
-}
 
-const ask = (report, retried = false) => {
-  const step = questionStep({ report, retried, mention: MENTION });
+const ask = (report) => {
+  const step = questionStep({ report: withBlock(report), asked: 0, mention: MENTION });
   assert.equal(step.action, 'ask', `expected the question to go to Yoan, got ${JSON.stringify(step)}`);
   return step.body;
 };
@@ -85,15 +82,15 @@ test('K1: the agent\'s three lines ВЪПРОС, ПРЕДЛАГАМ, БЕЗ ОТ
   assert.deepEqual(questionLines(REPORT_WITH_LINES), { question: QUESTION, propose: PROPOSE, noAnswer: NO_ANSWER }); // K1, task example
 });
 
-test('K1: the comment starts with "Въпрос:", "Предлагам:", "Без отговор:", one sentence each, at most 5 lines before "Подробности"', () => {
+test('K1: the comment starts with "Въпрос:", "Предлагам:", "Без отговор:", one sentence each, at most 5 lines', () => {
   const body = ask(REPORT_WITH_LINES);
   const head = headLines(body);
   assert.ok(head[0].startsWith(MENTION), `the comment starts with the mention of Yoan:\n${body}`); // task example: "@Йоан **Въпрос:** ..."
   assert.equal(labelled(head[0], 'Въпрос'), QUESTION); // K1: first line is the question
   assert.equal(labelled(head[1], 'Предлагам'), PROPOSE); // K1: second line is the proposal
   assert.equal(labelled(head[2], 'Без отговор'), NO_ANSWER); // K1: third line is what happens without an answer
-  assert.ok(head.length <= 5, `K1: at most 5 lines before "Подробности", got ${head.length}:\n${head.join('\n')}`); // K1
-  assert.doesNotMatch(head.join('\n'), /Wrote factory\/test|node --test/, 'the English report is not above "Подробности"'); // K1/K2
+  assert.ok(head.length <= 5, `K1: at most 5 lines, got ${head.length}:\n${head.join('\n')}`); // K1, INV-96 К2
+  assert.doesNotMatch(head.join('\n'), /Wrote factory\/test|node --test|Подробности/, 'no report in the comment'); // INV-96 К2
 });
 
 test('K1: the old "Чака: отговор на въпроса на ..." header with the report under it is gone', () => {
@@ -107,51 +104,23 @@ test('K1: the factory sends no report cut at 3000 characters and builds every qu
   assert.match(src, /\bquestionStep\s*\(/, 'factory.mjs builds the question comment with questionStep'); // K1, K3
 });
 
-// --- K2 ---
+// --- K2 (INV-96: the report is no longer in Linear; the whole report goes to the PR, see no-wait.test.mjs К10, К11) ---
 
-test('K2: a long report is whole in the closed "+++ Подробности" ... "+++" block under the three lines', () => {
-  assert.ok(LONG_REPORT.length > 3000, 'the fixture is longer than the 3000 characters cut today');
+test('K2: a long report is not cut into the comment; the question is still on top', () => {
+  assert.ok(LONG_REPORT.length > 3000, 'the fixture is longer than the 3000 characters cut before');
   const body = ask(LONG_REPORT);
-  const inside = details(body);
-  assert.ok(inside.includes('REPORT-START'), 'K2: the start of the report is in Подробности');
-  assert.ok(inside.includes('REPORT-END'), 'K2: the end of the report is in Подробности, nothing is cut');
-  assert.ok(inside.includes('criterion 80: test'), 'K2: the whole report, also past 3000 characters');
-  const top = body.indexOf('Въпрос:');
-  const block = body.indexOf('+++ Подробности');
-  assert.ok(top >= 0 && top < block, 'K2: the three lines are above the block, not under it');
-  assert.ok(!body.slice(0, block).includes('REPORT-START'), 'K2: no part of the report is above the three lines');
-  assert.equal(labelled(headLines(body)[0], 'Въпрос'), QUESTION); // K1/K2: the question is still on top
+  assert.ok(!body.includes('REPORT-START') && !body.includes('criterion 80'), 'INV-96 Какво правим 2: no agent report in Linear');
+  assert.equal(labelled(headLines(body)[0], 'Въпрос'), QUESTION); // K1: the question is on top
 });
 
-// --- K3 ---
-
-test('K3: a question without the three lines does not go to Yoan; the same agent runs again with an instruction to add them', () => {
-  assert.equal(questionLines(REPORT_WITHOUT_LINES), null); // K3: no three lines
-  const step = questionStep({ report: REPORT_WITHOUT_LINES, retried: false, mention: MENTION });
-  assert.equal(step.action, 'retry'); // K3: Yoan gets no comment
-  assert.equal(step.body, undefined, 'K3: no comment for Yoan on the first time');
-  for (const label of ['ВЪПРОС:', 'ПРЕДЛАГАМ:', 'БЕЗ ОТГОВОР:']) {
-    assert.ok(step.message.includes(label), `K3: the instruction names ${label}:\n${step.message}`);
-  }
-});
+// --- K3 (INV-96 К1 replaced the retry: a question without БЛОК goes back to the session with the sources) ---
 
 test('K3: a missing or empty line counts as no three lines', () => {
   const twoOnly = `Report.\nВЪПРОС: ${QUESTION}\nПРЕДЛАГАМ: ${PROPOSE}`;
   const emptyThird = `Report.\nВЪПРОС: ${QUESTION}\nПРЕДЛАГАМ: ${PROPOSE}\nБЕЗ ОТГОВОР:`;
   assert.equal(questionLines(twoOnly), null); // K3: three lines are needed
   assert.equal(questionLines(emptyThird), null); // K3: one sentence each, not an empty line
-  assert.equal(questionStep({ report: twoOnly, retried: false, mention: MENTION }).action, 'retry'); // K3
-});
-
-test('K3: without the three lines the second time, the comment is "Въпрос: агентът спря без ясен въпрос" and the report is in Подробности', () => {
-  const body = ask(REPORT_WITHOUT_LINES, true);
-  assert.equal(labelled(headLines(body)[0], 'Въпрос'), 'агентът спря без ясен въпрос'); // K3, literal
-  assert.ok(headLines(body).length <= 5, 'K1: at most 5 lines before "Подробности"');
-  assert.ok(details(body).includes('should I add an empty ChartModule?'), 'K3: the report is in Подробности');
-});
-
-test('K3: a question with the three lines goes to Yoan the first time, without a retry', () => {
-  assert.equal(questionStep({ report: REPORT_WITH_LINES, retried: false, mention: MENTION }).action, 'ask'); // K3: the retry is only for a missing line
+  assert.equal(questionLines(REPORT_WITHOUT_LINES), null); // K3
 });
 
 // --- K4 ---

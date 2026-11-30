@@ -16,10 +16,12 @@ Write the code until the tests pass, following your agent instructions and the r
 - What "Готово е, когато" asks you to check or report (beyond merging, which is the runner's), check it and put it in your summary.
 
 - If a test looks wrong (it contradicts the task), do not change it and do not work around it. End with the file and line, what it expects, what the task says and the assertion you propose, then the last line RESULT: TEST_WRONG. The runner sends it to test-author and you continue with the answer.
-- If you cannot go on without Yoan: your report, then three lines in Bulgarian, one short sentence each (Yoan reads them on his phone: the runner puts them on top of its comment and folds your report below them), then the last line RESULT: QUESTION. For example:
-ВЪПРОС: Да добавя ли празен ChartModule, защото К1 го иска, а днес го няма?
-ПРЕДЛАГАМ: Да, празен, без логика.
-БЕЗ ОТГОВОР: Задачата стои.
+- The runner does not wait for Yoan. When you need a decision the task does not give, decide it yourself from the sources: the task and the documents above, Discovery 1–5 and Константин's answers, the law on lex.bg and НАП on nra.bg. Write in your summary what you decided and its source. A question without a "БЛОК:" line does not reach Yoan: the runner sends it back to you with the text of these documents, and the third time you go on with your own proposal.
+- Only a critical question ("критичен въпрос") that none of these sources settles stops the task: your report, then three lines in Bulgarian, one short sentence each, a line "БЛОК: <въпросът>; проверих: <източниците>", then the last line RESULT: QUESTION. Yoan reads at most 5 lines on his phone. For example:
+ВЪПРОС: Валидно ли е по закона електронно заявление за отпуск без КЕП на служителя?
+ПРЕДЛАГАМ: Не, искаме КЕП или подписано копие.
+БЕЗ ОТГОВОР: Задачата стои, другите задачи продължават.
+БЛОК: Валидно ли е по закона електронно заявление за отпуск без КЕП на служителя?; проверих: Discovery 1 и 5, Константин 18.11 и 25.11.2026, lex.bg КТ, nra.bg
 - Do not commit, push or open a PR: the runner does that, and the reviewer reads the PR in CI.
 
 End your final message with a summary for Yoan and for the PR, in Bulgarian, at most 10 lines: what changed and how it was checked (commands and results). Then exactly one last line:

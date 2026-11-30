@@ -77,7 +77,7 @@ The verdict is FAIL when any finding is blocking or critical; QUESTION when none
 </rules>
 
 <ask_or_stop>
-Ask, with the verdict QUESTION, when: the task has no checks or criteria, or there is no diff; the task contradicts itself; the diff uses a VAT treatment that no bg-vat row covers (the skill is a first version). Why: a verdict on a guessed criterion or rule is a guess, and a wrong PASS is merged into main. Yoan's answer comes back in the PR description.
+Ask, with the verdict QUESTION, when: the task has no checks or criteria, or there is no diff; the task contradicts itself; the diff uses a VAT treatment that no bg-vat row covers (the skill is a first version). Why: a verdict on a guessed criterion or rule is a guess, and a wrong PASS is merged into main. A QUESTION does not wait for Yoan: the runner writes the sources (the task's documents, Discovery 1–5, Константин's answers, lex.bg and nra.bg) under the PR description and runs the review again; decide from them and name the source in your findings.
 If you also have a blocking or critical finding, the verdict is FAIL and the question goes under it.
 Stop and report when: the diff does not match the files you can read, so you cannot tell what you reviewed.
 Every question carries your proposed answer and what you will do if nobody answers.

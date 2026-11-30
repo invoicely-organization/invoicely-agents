@@ -19,8 +19,10 @@ Write the tests for this task, following your agent instructions. Their source i
 
 End your final message with your report (in English, at most 15 lines: each check or criterion, its test, how it fails now, the test command), then exactly one last line:
 RESULT: DONE
-If you cannot go on without Yoan: write the tests you can, then your report, then three lines in Bulgarian, one short sentence each (Yoan reads them on his phone: the runner puts them on top of its comment and folds your report below them), and the last line, as here:
-ВЪПРОС: Да добавя ли празен ChartModule, защото К1 го иска, а днес го няма?
-ПРЕДЛАГАМ: Да, празен, без логика.
-БЕЗ ОТГОВОР: Задачата стои.
+The runner does not wait for Yoan. When you need a decision the task does not give, decide it yourself from the sources: the task and the documents above, Discovery 1–5 and Константин's answers, the law on lex.bg and НАП on nra.bg; write in your report what you decided and its source. A question without a "БЛОК:" line does not reach Yoan: the runner sends it back to you with the text of these documents, and the third time you go on with your own proposal.
+Only a critical question ("критичен въпрос") that none of these sources settles stops the task: write the tests you can, then your report, then three lines in Bulgarian, one short sentence each, a line "БЛОК: <въпросът>; проверих: <източниците>", and the last line, as here:
+ВЪПРОС: Валидно ли е по закона електронно заявление за отпуск без КЕП на служителя?
+ПРЕДЛАГАМ: Не, искаме КЕП или подписано копие.
+БЕЗ ОТГОВОР: Задачата стои, другите задачи продължават.
+БЛОК: Валидно ли е по закона електронно заявление за отпуск без КЕП на служителя?; проверих: Discovery 1 и 5, Константин 18.11 и 25.11.2026, lex.bg КТ, nra.bg
 RESULT: QUESTION
