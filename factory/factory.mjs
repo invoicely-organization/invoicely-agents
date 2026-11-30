@@ -34,8 +34,8 @@ import { linearClient, mention } from './linear.mjs';
 import { answerAfter, planFromReady } from './linear-sync.mjs';
 import {
   budgetAnswer, classify, entryCosts, fillTemplate, findingLines, fixMessage, isReviewCheck, minutesBetween, newQueueEntry, nextRunnable,
-  parseOutcome, parseResult, retryAt, reviewDecision, reviewText, servicePlist, sessionArgs, statusAction, stoppedTaskPlan, summaryBody, taskCost,
-  transcriptFile,
+  parseOutcome, parseResult, questionBody, questionStep, retryAt, reviewDecision, reviewText, servicePlist, sessionArgs, statusAction, stoppedTaskPlan,
+  summaryBody, taskCost, transcriptFile,
 } from './lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -415,7 +415,7 @@ async function settleSession(task, role, r) {
     log(`${task.issue}: ${role} stopped by the Max limit; again at ${until.toString()}`);
     return true;
   }
-  updateItem(task.issue, { limitWaits: undefined, waitUntil: undefined });
+  updateItem(task.issue, { limitWaits: undefined, waitUntil: undefined, questionRetry: undefined });
   if (r.status === 'error') {
     await askYoan(task, {
       kind: 'error', role,
@@ -427,13 +427,14 @@ async function settleSession(task, role, r) {
     return true;
   }
   if (r.status === 'question') {
-    await askYoan(task, {
-      kind: 'question', role,
-      what: `отговор на въпроса на ${role}.`,
-      todo: 'прочети въпроса и предложения отговор по-долу и отговори тук.',
-      ifNot: 'задачата стои, нищо не се променя.',
-      details: r.report.slice(0, 3000),
-    });
+    // The three lines on top, the whole report folded below (INV-95); without them, the same session once more.
+    const step = questionStep({ report: r.report, retried: Boolean(task.questionRetry), mention: await yoanMention() });
+    if (step.action === 'retry') {
+      updateItem(task.issue, { questionRetry: true, message: step.message, sessions: { ...(task.sessions ?? {}), [role]: r.session } });
+      log(`${task.issue}: ${role} asked without the three lines; one more try`);
+      return true;
+    }
+    await askYoan(task, { kind: 'question', role, body: step.body });
     return true;
   }
   return false;
@@ -504,10 +505,13 @@ async function stepCode(task) {
       updateItem(task.issue, { disputes: 0, stage: 'tests-fix', afterDispute: task.stage, message: toTestAuthor });
       await askYoan(task, {
         kind: 'dispute', role: 'test-author',
-        what: `test-author и implementer не са съгласни за тест, вече ${MAX_DISPUTES} пъти.`,
-        todo: 'прочети спора по-долу и пиши тук кой е прав и какво да направят. Предложение: прав е този, който следва "Как проверявам".',
-        ifNot: 'задачата стои, нищо не се слива.',
-        details: r.report.slice(0, 3000),
+        body: questionBody({
+          mention: await yoanMention(),
+          question: `test-author и implementer не са съгласни за тест вече ${MAX_DISPUTES} пъти: кой е прав?`,
+          propose: 'прав е този, който следва "Как проверявам".',
+          noAnswer: 'задачата стои, нищо не се слива.',
+          report: r.report,
+        }),
       });
       return;
     }
@@ -519,9 +523,14 @@ async function stepCode(task) {
   await commitAll(wt, task.stage === 'fix' ? `${task.issue}: fix round ${round}` : `${task.issue}: ${task.title}`);
   if (git(wt, ['rev-list', '--count', 'origin/main..HEAD']) === '0') {
     await askYoan(task, {
-      kind: 'question', role: 'implementer', what: 'implementer свърши без нито една промяна, така че няма PR.',
-      todo: 'прочети отчета по-долу и пиши тук какво да направи. Предложение: уточни "Какво" в задачата.', ifNot: 'задачата стои.',
-      details: r.report.slice(0, 3000),
+      kind: 'question', role: 'implementer',
+      body: questionBody({
+        mention: await yoanMention(),
+        question: 'implementer свърши без нито една промяна, така че няма PR: какво да направи?',
+        propose: 'уточни "Какво" в задачата.',
+        noAnswer: 'задачата стои.',
+        report: r.report,
+      }),
     });
     return;
   }
@@ -602,7 +611,7 @@ async function fixRound(task, { review = null, failed = [], conflict = null }) {
     });
     return;
   }
-  updateItem(task.issue, { stage: 'fix', round, message: fixMessage({ round, maxRounds: MAX_ROUNDS, review, failed, conflict }), reviewReruns: undefined, waitUntil: undefined, limitWaits: undefined });
+  updateItem(task.issue, { stage: 'fix', round, message: fixMessage({ round, maxRounds: MAX_ROUNDS, review, failed, conflict }), reviewReruns: undefined, waitUntil: undefined, limitWaits: undefined, questionRetry: undefined });
   log(`${task.issue}: fix round ${round}${review ? ' (review)' : ''}${failed.length ? ` (${failed.join(', ')})` : ''}${conflict ? ' (conflict with main)' : ''}`);
 }
 
@@ -700,11 +709,18 @@ async function processReview(task) {
       updateItem(task.issue, { waitUntil: d.until, limitWaits: (task.limitWaits ?? 0) + 1 });
       log(`${task.issue}: the review waits for the Max limit; again at ${d.until}`);
       return undefined;
-    case 'question':
-      return askYoan(task, {
-        kind: 'review_question', role: 'reviewer', what: `отговор на въпроса на reviewer-а за ${task.pr}.`,
-        todo: 'прочети въпроса и предложения отговор по-долу и отговори тук.', ifNot: 'PR-ът стои и не се слива.', details: d.text.slice(0, 3000),
-      });
+    case 'question': {
+      // Without the three lines the review job runs once more, with the instruction in the PR description it reads.
+      const ask = { report: d.text, mention: await yoanMention(), noAnswer: 'PR-ът стои и не се слива.' };
+      const step = questionStep({ ...ask, retried: Boolean(task.questionRetry) });
+      if (step.action === 'retry' && (await addToPrBody(task, `## Указание на runner-а към reviewer-а\n\n${step.message}`)) && (await rerunReview(task, reviewCheck))) {
+        updateItem(task.issue, { questionRetry: true, rerunAt: new Date().toISOString(), reviewSince: new Date().toISOString() });
+        log(`${task.issue}: the reviewer asked without the three lines; the review job runs again`);
+        return undefined;
+      }
+      const body = step.action === 'ask' ? step.body : questionStep({ ...ask, retried: true }).body;
+      return askYoan(task, { kind: 'review_question', role: 'reviewer', body });
+    }
     case 'fix':
       return fixRound(task, { review: d.review ?? null, failed: d.failed ?? [] });
     case 'merge':
@@ -813,15 +829,17 @@ async function comment(issueKey, body) {
 
 // A question in three parts that mentions Yoan (a notification on his phone) and moves the task to "Чака Йоан".
 // The task leaves the queue; the ledger keeps it as it was, so his answer puts it back where it stopped.
-async function askYoan(task, { kind, role, what, todo, ifNot, details = '' }) {
+// An agent's question comes with its own body (questionStep, INV-95): the three lines on top, the report folded below.
+async function askYoan(task, { kind, role, what, todo, ifNot, details = '', body: questionComment = null }) {
   // The queue item is fresher than the copy a step holds (session ids are written there as they start).
   const snapshot = { ...task, ...readQueue().find((t) => t.issue === task.issue) };
   delete snapshot.waitUntil;
+  delete snapshot.questionRetry;
   ledger({ issue: task.issue, status: 'needs_answer', kind, role, pr: task.pr ?? null, task: snapshot });
   updateItem(task.issue, null);
   log(`${task.issue}: waits for Yoan (${kind})`);
   const who = await yoanMention();
-  const body = `${who ? `${who} ` : ''}**Чака:** ${what}\n\n**Какво да направиш:** ${todo}\n\n**Ако не отговориш:** ${ifNot}${details ? `\n\n---\n\n${details}` : ''}`;
+  const body = questionComment ?? `${who ? `${who} ` : ''}**Чака:** ${what}\n\n**Какво да направиш:** ${todo}\n\n**Ако не отговориш:** ${ifNot}${details ? `\n\n---\n\n${details}` : ''}`;
   try {
     await setState(task.issue, 'Чака Йоан');
   } catch (error) {
@@ -963,18 +981,25 @@ function resumeAfterAnswer(last, answer) {
 
 // The reviewer reads the PR's description as its brief, so Yoan's answer goes there too.
 async function addAnswerToPr(item, last, answer) {
+  await addToPrBody(item, `## Отговор на Йоан на въпроса на reviewer-а\n\n${answer}`);
+}
+
+// A section at the end of the PR's description; false when GitHub refused it.
+async function addToPrBody(item, section) {
   try {
     const cwd = repoDir(item);
     const body = await gh(['pr', 'view', item.pr, '--json', 'body', '-q', '.body'], { cwd });
     const file = path.join(os.tmpdir(), `invoicely-pr-${item.issue}-answer.md`);
-    fs.writeFileSync(file, `${body}\n\n## Отговор на Йоан на въпроса на reviewer-а\n\n${answer}\n`);
+    fs.writeFileSync(file, `${body}\n\n${section}\n`);
     try {
       await gh(['pr', 'edit', item.pr, '--body-file', file], { asBot: true, cwd });
     } finally {
       fs.rmSync(file, { force: true });
     }
+    return true;
   } catch (error) {
-    log(`${item.issue}: the answer did not reach the PR: ${error.message.split('\n')[0]}`);
+    log(`${item.issue}: the PR description did not change: ${error.message.split('\n')[0]}`);
+    return false;
   }
 }
 

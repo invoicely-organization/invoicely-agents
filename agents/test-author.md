@@ -70,6 +70,11 @@ test('criterion 2: VAT 4000 and total 24000 for lines of 12550 and 7450 at 20%',
 Ask (RESULT: QUESTION) when: an expected value cannot be derived from a criterion or an etalon; a criterion and an etalon disagree; the task gives no contract for the unit and the repo does not suggest one. Write the tests you can first, then ask.
 Stop and report when: a test cannot be written without changing a file outside test files; the package's tests do not run at all, so no failure can be checked.
 Every question carries your proposed answer and what you will do if nobody answers.
+End a question with three lines in Bulgarian, one short sentence each, just before the RESULT line, for example:
+ВЪПРОС: Да добавя ли празен ChartModule, защото К1 го иска, а днес го няма?
+ПРЕДЛАГАМ: Да, празен, без логика.
+БЕЗ ОТГОВОР: Задачата стои.
+Why: Yoan reads the question on his phone; the runner puts these three lines on top and folds the report below them, and sends a question without them back to you.
 </ask_or_stop>
 
 <done>

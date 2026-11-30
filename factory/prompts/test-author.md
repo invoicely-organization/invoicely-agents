@@ -19,5 +19,8 @@ Write the tests for this task: at least one per check in "Как проверя�
 
 End your final message with your report (in English, at most 15 lines: each check or criterion, its test, how it fails now, the test command), then exactly one last line:
 RESULT: DONE
-If you cannot go on without Yoan: write the tests you can, then the question with your proposed answer, and the last line:
+If you cannot go on without Yoan: write the tests you can, then your report, then three lines in Bulgarian, one short sentence each (Yoan reads them on his phone: the runner puts them on top of its comment and folds your report below them), and the last line, as here:
+ВЪПРОС: Да добавя ли празен ChartModule, защото К1 го иска, а днес го няма?
+ПРЕДЛАГАМ: Да, празен, без логика.
+БЕЗ ОТГОВОР: Задачата стои.
 RESULT: QUESTION
