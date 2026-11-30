@@ -1,6 +1,6 @@
 // The Linear documents a task links, for the agents, which do not see Linear (INV-71). The runner reads them at the
 // start of every new session and gives their full text to test-author and the implementer in the prompt, and to the
-// reviewer in the PR description. A task without acceptance criteria ("Как проверявам") starts no session.
+// reviewer in the PR description. A task without acceptance criteria ("Критерии за приемане" or "Как проверявам") starts no session.
 
 // https://linear.app/<workspace>/document/<slug>; the slugId is the part after the slug's last dash.
 const DOCUMENT_URL = /https:\/\/linear\.app\/[^/\s)>\]]+\/document\/([A-Za-z0-9-]+)/g;
@@ -15,30 +15,36 @@ export function documentLinks(text) {
   return slugs;
 }
 
-const CHECKS_HEADING = /^\s*(?:#{1,6}\s*|\*\*)Как проверявам(?:\*\*)?\s*:?\s*$/u;
+// "Как проверявам" (older tasks) or "Критерии за приемане" (the INV-82 template); "Как проверявам на staging" does not
+// match, because its steps are not criteria (INV-93).
+const CHECKS_HEADING = /^\s*(?:#{1,6}\s*|\*\*)(?:Как проверявам|Критерии за приемане)(?:\*\*)?\s*:?\s*$/u;
 const SECTION_END = /^\s*(?:#{1,6}\s|\+\+\+)/;
 
-// The text of the "Как проверявам" section, or null when the task has none.
+// The text of the criteria section: the first non-empty one when the task has several, '' when all are empty, null
+// when the task has none.
 export function checksSection(text) {
   const lines = String(text ?? '').split('\n');
-  const at = lines.findIndex((line) => CHECKS_HEADING.test(line));
-  if (at === -1) return null;
-  const body = [];
-  for (const line of lines.slice(at + 1)) {
-    if (SECTION_END.test(line)) break;
-    body.push(line);
-  }
-  return body.join('\n').trim();
+  let found = null;
+  lines.forEach((line, at) => {
+    if (found || !CHECKS_HEADING.test(line)) return;
+    const body = [];
+    for (const next of lines.slice(at + 1)) {
+      if (SECTION_END.test(next)) break;
+      body.push(next);
+    }
+    found = body.join('\n').trim();
+  });
+  return found;
 }
 
 // Whether a session may start: 'ask' when the criteria are missing or empty, or a linked document cannot be read.
 export function sessionGate({ text, unreadable = [] }) {
   const checks = checksSection(text);
   if (checks === null) {
-    return { action: 'ask', what: 'задачата няма раздел "Как проверявам", а без критерии за приемане runner-ът не пуска сесия.' };
+    return { action: 'ask', what: 'задачата няма раздел "Критерии за приемане" или "Как проверявам", а без критерии за приемане runner-ът не пуска сесия.' };
   }
   if (checks === '') {
-    return { action: 'ask', what: 'разделът "Как проверявам" на задачата е празен, а без критерии за приемане runner-ът не пуска сесия.' };
+    return { action: 'ask', what: 'разделът "Критерии за приемане" или "Как проверявам" на задачата е празен, а без критерии за приемане runner-ът не пуска сесия.' };
   }
   if (unreadable.length) {
     return { action: 'ask', what: `runner-ът не може да прочете ${unreadable.length === 1 ? 'документа' : 'документите'} от Linear, ${unreadable.length === 1 ? 'който задачата посочва' : 'които задачата посочва'}: ${unreadable.join(', ')} (изтрит или без достъп).` };
