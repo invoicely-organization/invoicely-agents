@@ -40,7 +40,7 @@ import { answerAfter, planFromReady } from './linear-sync.mjs';
 import {
   blockBody, budgetAnswer, budgetStep, classify, entryCosts, fillTemplate, findingLines, isReviewCheck, LINEAR_COMMENT_LIMIT, linearText, mergedStep,
   minutesBetween, newQueueEntry, nextRunnable, parseOutcome, parseResult, prReportBody, questionStep, retryAt, reviewDecision, reviewQuestionStep,
-  reviewStuckStep, reviewText, roundStep, SELF_DECIDE_TIMES, servicePlist, sessionArgs, statusAction, stoppedTaskPlan, summaryBody, taskCost,
+  reviewStuckStep, reviewText, roundStep, servicePlist, sessionArgs, statusAction, stoppedTaskPlan, summaryBody, taskCost,
   transcriptFile,
 } from './lib.mjs';
 
@@ -73,6 +73,8 @@ const MAX_LIMIT_WAITS = 8; // limit resets waited for in a row before Yoan is to
 const MAX_REVIEW_ERRORS = 5; // rounds in a row in which GitHub or git failed on a PR before Yoan is told
 const REVIEW_TIMEOUT_MINUTES = 150;
 const PR_BODY_LIMIT = 65000; // GitHub refuses a PR description of more than about 65 536 characters
+// The collapsed "Документи" section openPr writes with prDocumentsSection.
+const PR_DOCUMENTS_SECTION = /<details>\n<summary>Документи \(\d+\)<\/summary>[\s\S]*?\n<\/details>/;
 
 // The runner runs from the main checkout of invoicely-agents, which stays on main and which nobody works in.
 const RUNS_FROM_REPO = path.resolve(path.dirname(HERE)) === path.resolve(AGENTS_REPO);
@@ -434,7 +436,8 @@ async function settleSession(task, role, r) {
   if (r.status === 'question') {
     // Only a БЛОК line goes to Yoan (INV-96 К2); any other question goes back to the same session at once, with the
     // sources (К1), and from the third one on with the agent's own proposal (К3). Linear gets nothing.
-    const asked = task.asked ?? 0;
+    // Counted per agent (К3: "агент ... пита за трети път").
+    const asked = task.askedBy?.[role] ?? 0;
     const ask = { report: r.report, asked, mention: await yoanMention(), pr: task.pr ?? '' };
     let step = questionStep(ask);
     if (step.action === 'self') step = questionStep({ ...ask, sources: await sourcesMessage(task) });
@@ -443,7 +446,7 @@ async function settleSession(task, role, r) {
       return true;
     }
     ledger({ issue: task.issue, status: 'answered', kind: 'question', auto: true, role, action: step.action });
-    updateItem(task.issue, { asked: asked + 1, resumeNow: true, message: step.message, sessions: { ...(task.sessions ?? {}), [role]: r.session } });
+    updateItem(task.issue, { askedBy: { ...(task.askedBy ?? {}), [role]: asked + 1 }, resumeNow: true, message: step.message, sessions: { ...(task.sessions ?? {}), [role]: r.session } });
     if (task.pr) await prComment(task, prReportBody({ issue: task.issue, report: r.report, title: `Въпрос на ${role}, върнат за решение от източниците` }));
     log(`${task.issue}: ${role} asked without БЛОК; it decides ${step.action === 'self' ? 'from the sources' : 'with its own proposal'} (${asked + 1})`);
     return true;
@@ -453,13 +456,17 @@ async function settleSession(task, role, r) {
 
 // The К1 message: the task's documents and the source documents (SOURCE_DOCUMENTS), read from Linear now.
 async function sourcesMessage(task) {
+  return selfDecideMessage(await sourceDocs(task));
+}
+
+async function sourceDocs(task) {
   const docs = [...(readJson(documentsFile(task), null) ?? [])];
   for (const source of SOURCE_DOCUMENTS) {
     const doc = await linearDocument(linear, source.slugId);
     if (!doc) log(`${task.issue}: the source "${source.title}" could not be read from Linear`);
     else if (!docs.some((d) => d.id === doc.id)) docs.push(doc);
   }
-  return selfDecideMessage(docs);
+  return docs;
 }
 
 // A session that wrote outside its role gets one chance to put the files back; then Yoan is asked.
@@ -782,23 +789,42 @@ async function processReview(task) {
 
 // A reviewer's question never goes to Linear (К4): the К1 message (or, from the third question, the reviewer's own
 // proposal) goes under the PR description it reads, and the review runs again on the same head.
+// Counted apart from the other agents' questions; from the third one on it is always the reviewer's own proposal, so
+// a reviewer's question never stops the task.
 async function reviewerQuestion(task, text, reviewCheck) {
-  const asked = task.asked ?? 0;
-  if (asked > SELF_DECIDE_TIMES) return reviewStuck(task, reviewCheck, `reviewer-ът пита пак за ${task.pr}, след като runner-ът му върна въпроса ${asked} пъти.`);
+  const asked = task.askedBy?.reviewer ?? 0;
   const step = questionStep({ report: text, asked });
-  const message = step.action === 'propose' ? step.message : await sourcesMessage(task);
+  const docs = step.action === 'propose' ? [] : await sourceDocs(task);
+  const full = step.action === 'propose' ? step.message : selfDecideMessage(docs);
+  // The instruction and the list of sources always go into the description; when GitHub's limit leaves no room for
+  // the documents' text, it goes to PR comments instead (and so may the "Документи" section of the description).
+  const short = step.action === 'propose' ? step.message : `${selfDecideMessage([])}\n\nThe documents' text is in the PR comments below, for lack of room in this description.`;
+  const comments = [];
   let set = null;
   const written = await editPrBody(task, (prBody) => {
-    // Within GitHub's limit for the description: the instruction comes first, so a cut takes only documents' text.
-    const room = PR_BODY_LIMIT - prBody.length - 200;
-    const fitted = message.length <= room ? message : `${message.slice(0, Math.max(0, room))}\n\n[...]`;
-    const next = reviewQuestionStep({ prBody, message: fitted });
+    const fits = (body, message) => reviewQuestionStep({ prBody: body, message }).prBody.length <= PR_BODY_LIMIT;
+    let body = prBody;
+    let message = full;
+    if (!fits(body, message)) {
+      message = short;
+      if (docs.length) comments.push(prReportBody({ issue: task.issue, report: documentsBlock(docs), title: 'Източниците за въпроса на reviewer-а' }));
+    }
+    if (!fits(body, message)) {
+      const section = PR_DOCUMENTS_SECTION.exec(body)?.[0];
+      if (section) {
+        body = body.replace(section, '(The documents section is in a PR comment, for lack of room in this description.)');
+        comments.push(section);
+      }
+    }
+    if (!fits(body, message)) body = `${body.slice(0, Math.max(0, PR_BODY_LIMIT - message.length - 300))}\n\n[...]`;
+    const next = reviewQuestionStep({ prBody: body, message });
     set = next.set;
     return next.prBody;
   });
   if (!written) return reviewStuck(task, reviewCheck, `runner-ът не може да запише указанието към reviewer-а в ${task.pr}.`);
+  for (const body of comments) await prComment(task, body);
   ledger({ issue: task.issue, status: 'answered', kind: 'question', auto: true, role: 'reviewer', action: step.action });
-  updateItem(task.issue, { ...set, asked: asked + 1, reviewSince: new Date().toISOString() });
+  updateItem(task.issue, { ...set, askedBy: { ...(task.askedBy ?? {}), reviewer: asked + 1 }, reviewSince: new Date().toISOString() });
   log(`${task.issue}: the reviewer asked; the runner's answer is in the PR description and the review runs again`);
   return undefined;
 }
@@ -830,14 +856,16 @@ async function budgetFor(task) {
   const spent = taskCost(readLedger(), task.issue, task.since).sessions;
   const leftOf = (c) => Math.floor((c - spent) * 100) / 100;
   // Over the cap the runner raises it itself, up to 3 times the initial budget (К7); only above that Yoan is asked.
+  // The initial budget is the task's own cap before the first raise, kept so that later raises count from it.
+  const initialUsd = task.initialBudgetUsd ?? start;
   let cap = start;
   while (leftOf(cap) < 1) {
-    const step = budgetStep({ budgetUsd: cap, initialUsd: config.budgetUsd });
+    const step = budgetStep({ budgetUsd: cap, initialUsd });
     if (step.action !== 'raise') break;
     cap = step.budgetUsd;
   }
   if (cap !== start) {
-    updateItem(task.issue, { budgetUsd: cap });
+    updateItem(task.issue, { budgetUsd: cap, initialBudgetUsd: initialUsd });
     log(`${task.issue}: over its budget; the runner raises the cap to $${cap}`);
   }
   const left = leftOf(cap);
