@@ -7,11 +7,16 @@
 //      locks the tests for the implementer and the code for test-author, and the runner checks every session's diff.
 //      A test the implementer calls wrong goes back to test-author with the reason.
 //   3. The reviewer reads the PR in CI (the review job) and writes a GitHub review, inline where it can.
-//   4. Findings or a red CI: the implementer fixes them in the same PR and the reviewer looks again. After 3 rounds
-//      the task goes to "Чака Йоан" with the question. An exhausted Max limit is not a failure: the step waits and
-//      runs again after the reset.
-//   5. Reviewer PASS and green CI: the runner merges.
-//   6. The summary goes into the task; a task labelled UI goes to "Чака Йоан" for Yoan's check, the others to Done.
+//   4. Findings or a red CI: the implementer fixes them in the same PR and the reviewer looks again, up to 5 rounds;
+//      then the task goes to "Чака Йоан" as a БЛОК. An exhausted Max limit is not a failure: the step waits and runs
+//      again after the reset.
+//   5. Reviewer PASS and green CI: the runner writes the agents' whole report in the PR and merges.
+//   6. A short summary with the PR link goes into the task, which goes to Done; a UI task gets the label
+//      "Сутрешна проверка" for Yoan's check.
+//
+// The runner does not wait for Yoan (INV-96): an agent's question goes back to the same session with the sources
+// (documents.mjs SOURCE_DOCUMENTS); only a "БЛОК:" line, more than 5 fix rounds, 3 times the budget or a review stuck
+// twice stop a task. In Linear the runner writes at most 5 lines and 800 characters; everything else is in the PR.
 //
 //   factory queue run              the runner (launchd runs it as com.invoicely.runner)
 //   factory status                 the queue, locks and the last runs
@@ -28,14 +33,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { mergeInProgress, policyViolations, unmergedFiles } from './git-check.mjs';
 import { appSettings, installationToken, sessionEnv, writeGhConfig } from './github-app.mjs';
-import { documentsBlock, linearDocument, linearGlossary, prDocumentsSection, sessionGate, taskDocuments } from './documents.mjs';
+import { documentsBlock, linearDocument, linearGlossary, prDocumentsSection, selfDecideMessage, sessionGate, SOURCE_DOCUMENTS, taskDocuments } from './documents.mjs';
 import { cleanupSummary, oldLogs, parseWorktrees, planCleanup } from './janitor.mjs';
 import { linearClient, mention } from './linear.mjs';
 import { answerAfter, planFromReady } from './linear-sync.mjs';
 import {
-  budgetAnswer, classify, entryCosts, fillTemplate, findingLines, fixMessage, isReviewCheck, minutesBetween, newQueueEntry, nextRunnable,
-  parseOutcome, parseResult, questionBody, questionStep, retryAt, reviewDecision, reviewText, servicePlist, sessionArgs, statusAction, stoppedTaskPlan,
-  summaryBody, taskCost, transcriptFile,
+  blockBody, budgetAnswer, budgetStep, classify, entryCosts, fillTemplate, findingLines, isReviewCheck, LINEAR_COMMENT_LIMIT, linearText, mergedStep,
+  minutesBetween, newQueueEntry, nextRunnable, parseOutcome, parseResult, prReportBody, questionStep, retryAt, reviewDecision, reviewQuestionStep,
+  reviewStuckStep, reviewText, roundStep, SELF_DECIDE_TIMES, servicePlist, sessionArgs, statusAction, stoppedTaskPlan, summaryBody, taskCost,
+  transcriptFile,
 } from './lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -49,7 +55,7 @@ const config = {
   // plugin's folder, and the task copies live inside the repo (INV-49).
   plugin: path.join(STATE, 'plugin'),
   pluginRef: 'origin/main',
-  budgetUsd: 15, // API dollars a task's sessions may spend; then it asks Yoan
+  budgetUsd: 15, // API dollars a task's sessions may spend; the runner raises it up to 3 times this, then asks Yoan
   nodeBin: '',
   linearTeam: 'INV',
   ...readJson(path.join(STATE, 'config.json'), {}),
@@ -62,8 +68,7 @@ const LEDGER = path.join(STATE, 'ledger', 'runs.jsonl');
 const PAUSED = path.join(STATE, 'paused');
 for (const dir of ['locks', 'ledger', 'logs', 'briefs']) fs.mkdirSync(path.join(STATE, dir), { recursive: true });
 
-const MAX_ROUNDS = 3; // review rounds before the task goes to Yoan
-const MAX_DISPUTES = 2; // times a test may go back to test-author before Yoan decides
+const MAX_DISPUTES = 2; // times a test goes back to test-author before its decision is final, without Yoan (INV-96 К6)
 const MAX_LIMIT_WAITS = 8; // limit resets waited for in a row before Yoan is told ("Credit balance is too low" may not reset)
 const MAX_REVIEW_ERRORS = 5; // rounds in a row in which GitHub or git failed on a PR before Yoan is told
 const REVIEW_TIMEOUT_MINUTES = 150;
@@ -380,7 +385,7 @@ async function runSession(task, role, wt, budget) {
   log(`${task.issue}: ${role} starts in ${wt}${resumed ? ' (resumed)' : ''}, cap $${budget}`);
   // Once claude runs, a restart resumes the session instead of repeating the instructions. Not before: a claude that
   // does not start leaves the step's message (findings, Yoan's answer) in the queue for the next try.
-  const { code, stdout, spawnError } = await runClaude(args, wt, logFile, role, () => updateItem(task.issue, { message: CONTINUE }));
+  const { code, stdout, spawnError } = await runClaude(args, wt, logFile, role, () => updateItem(task.issue, { message: CONTINUE, resumeNow: undefined }));
   if (spawnError) throw new Error(`claude did not start: ${spawnError.message}`);
   const result = parseResult(stdout);
   const status = classify(result);
@@ -415,7 +420,7 @@ async function settleSession(task, role, r) {
     log(`${task.issue}: ${role} stopped by the Max limit; again at ${until.toString()}`);
     return true;
   }
-  updateItem(task.issue, { limitWaits: undefined, waitUntil: undefined, questionRetry: undefined });
+  updateItem(task.issue, { limitWaits: undefined, waitUntil: undefined });
   if (r.status === 'error') {
     await askYoan(task, {
       kind: 'error', role,
@@ -427,17 +432,34 @@ async function settleSession(task, role, r) {
     return true;
   }
   if (r.status === 'question') {
-    // The three lines on top, the whole report folded below (INV-95); without them, the same session once more.
-    const step = questionStep({ report: r.report, retried: Boolean(task.questionRetry), mention: await yoanMention() });
-    if (step.action === 'retry') {
-      updateItem(task.issue, { questionRetry: true, message: step.message, sessions: { ...(task.sessions ?? {}), [role]: r.session } });
-      log(`${task.issue}: ${role} asked without the three lines; one more try`);
+    // Only a БЛОК line goes to Yoan (INV-96 К2); any other question goes back to the same session at once, with the
+    // sources (К1), and from the third one on with the agent's own proposal (К3). Linear gets nothing.
+    const asked = task.asked ?? 0;
+    const ask = { report: r.report, asked, mention: await yoanMention(), pr: task.pr ?? '' };
+    let step = questionStep(ask);
+    if (step.action === 'self') step = questionStep({ ...ask, sources: await sourcesMessage(task) });
+    if (step.action === 'ask') {
+      await askYoan(task, { kind: 'question', role, body: step.body });
       return true;
     }
-    await askYoan(task, { kind: 'question', role, body: step.body });
+    ledger({ issue: task.issue, status: 'answered', kind: 'question', auto: true, role, action: step.action });
+    updateItem(task.issue, { asked: asked + 1, resumeNow: true, message: step.message, sessions: { ...(task.sessions ?? {}), [role]: r.session } });
+    if (task.pr) await prComment(task, prReportBody({ issue: task.issue, report: r.report, title: `Въпрос на ${role}, върнат за решение от източниците` }));
+    log(`${task.issue}: ${role} asked without БЛОК; it decides ${step.action === 'self' ? 'from the sources' : 'with its own proposal'} (${asked + 1})`);
     return true;
   }
   return false;
+}
+
+// The К1 message: the task's documents and the source documents (SOURCE_DOCUMENTS), read from Linear now.
+async function sourcesMessage(task) {
+  const docs = [...(readJson(documentsFile(task), null) ?? [])];
+  for (const source of SOURCE_DOCUMENTS) {
+    const doc = await linearDocument(linear, source.slugId);
+    if (!doc) log(`${task.issue}: the source "${source.title}" could not be read from Linear`);
+    else if (!docs.some((d) => d.id === doc.id)) docs.push(doc);
+  }
+  return selfDecideMessage(docs);
 }
 
 // A session that wrote outside its role gets one chance to put the files back; then Yoan is asked.
@@ -478,8 +500,9 @@ async function stepTests(task) {
     Object.assign(next, { testsCommit: git(wt, ['rev-parse', 'HEAD']), testFiles: [...new Set([...(task.testFiles ?? []), ...files])] });
   }
   if (!dispute) next.testReport = r.report;
+  else next.lastDispute = r.report;
   next.message = dispute
-    ? `test-author answered your report about the tests:\n\n${r.report}\n\n${r.status === 'keep' ? 'The test stays as it is: implement to it, or end with RESULT: QUESTION if you still think the task says otherwise.' : `test-author changed the tests${changed ? ` (commit ${next.testsCommit.slice(0, 10)})` : ''}: run them again.`} Then finish the same instructions, ending with the RESULT line.`
+    ? `test-author answered your report about the tests:\n\n${r.report}\n\n${r.status === 'keep' ? `The test stays as it is: implement to it.${(task.disputes ?? 0) > MAX_DISPUTES ? ' This decision is final: the task does not wait for Yoan.' : ' If you still think the task says otherwise, end with RESULT: TEST_WRONG and the reason.'}` : `test-author changed the tests${changed ? ` (commit ${next.testsCommit.slice(0, 10)})` : ''}: run them again.`} Then finish the same instructions, ending with the RESULT line.`
     : undefined;
   updateItem(task.issue, next);
   log(`${task.issue}: tests ${changed ? 'committed' : 'unchanged'}; next ${next.stage}`);
@@ -499,24 +522,20 @@ async function stepCode(task) {
     // The implementer's work so far is kept in a commit, so that test-author's diff is only its own.
     await commitAll(wt, `${task.issue}: work in progress, before test-author's answer`);
     const disputes = (task.disputes ?? 0) + 1;
-    const toTestAuthor = `The implementer says a test is wrong:\n\n${r.report}\n\nCheck it against the task. If the implementer is right, fix the test and end with RESULT: DONE. If the test is right, leave it and explain why for the implementer, ending with RESULT: KEEP.`;
-    if (disputes > MAX_DISPUTES) {
-      // Yoan's answer goes to test-author with the implementer's report, then back to the implementer.
-      updateItem(task.issue, { disputes: 0, stage: 'tests-fix', afterDispute: task.stage, message: toTestAuthor });
-      await askYoan(task, {
-        kind: 'dispute', role: 'test-author',
-        body: questionBody({
-          mention: await yoanMention(),
-          question: `test-author и implementer не са съгласни за тест вече ${MAX_DISPUTES} пъти: кой е прав?`,
-          propose: 'прав е този, който следва "Как проверявам".',
-          noAnswer: 'задачата стои, нищо не се слива.',
-          report: r.report,
-        }),
+    if (disputes > MAX_DISPUTES + 1) {
+      // test-author already decided for good (К6): the implementer goes on with the tests as they are.
+      updateItem(task.issue, {
+        disputes, guardRetry: undefined, resumeNow: true,
+        message: `test-author already decided the disagreement about the tests for good, and the task does not wait for Yoan:\n\n${task.lastDispute ?? ''}\n\nImplement to the tests as they are and finish the same instructions, ending with the RESULT line. Write in your summary which test you still think is wrong and why, for the reviewer.`,
       });
+      log(`${task.issue}: the implementer calls a test wrong again; test-author's decision stands`);
       return;
     }
+    const final = disputes > MAX_DISPUTES;
+    // From the third time on, test-author decides for good by the task's criteria (К6): no question to Yoan.
+    const toTestAuthor = `The implementer says a test is wrong:\n\n${r.report}\n\nCheck it against the task's criteria. If the implementer is right, fix the test and end with RESULT: DONE. If the test is right, leave it and explain why for the implementer, ending with RESULT: KEEP.${final ? ' This is the last round of this disagreement: your decision is final and the task does not wait for Yoan.' : ''}`;
     updateItem(task.issue, { stage: 'tests-fix', afterDispute: task.stage, disputes, guardRetry: undefined, message: toTestAuthor });
-    log(`${task.issue}: the implementer calls a test wrong; back to test-author (${disputes}/${MAX_DISPUTES})`);
+    log(`${task.issue}: the implementer calls a test wrong; back to test-author (${disputes}/${MAX_DISPUTES}${final ? ', final' : ''})`);
     return;
   }
   const round = task.round ?? 0;
@@ -524,17 +543,14 @@ async function stepCode(task) {
   if (git(wt, ['rev-list', '--count', 'origin/main..HEAD']) === '0') {
     await askYoan(task, {
       kind: 'question', role: 'implementer',
-      body: questionBody({
-        mention: await yoanMention(),
-        question: 'implementer свърши без нито една промяна, така че няма PR: какво да направи?',
-        propose: 'уточни "Какво" в задачата.',
-        noAnswer: 'задачата стои.',
-        report: r.report,
-      }),
+      what: 'implementer свърши без нито една промяна, така че няма PR: какво да направи?',
+      todo: 'уточни "Какво правим" в задачата и пиши тук "опитай пак".',
+      ifNot: 'задачата стои.',
+      details: r.report,
     });
     return;
   }
-  updateItem(task.issue, { stage: 'publish', message: undefined, guardRetry: undefined, ...(task.stage === 'code' ? { report: r.report } : {}) });
+  updateItem(task.issue, { stage: 'publish', message: undefined, guardRetry: undefined, ...(task.stage === 'code' ? { report: r.report } : { fixReport: r.report }) });
   await publish(readQueue().find((t) => t.issue === task.issue));
 }
 
@@ -544,12 +560,41 @@ async function publish(task) {
   const sha = await push(task, wt);
   const pr = task.pr ?? (await existingPr(task)) ?? (await openPr(task, task.report));
   updateItem(task.issue, {
-    stage: 'review', pr, pushedSha: sha, reviewSince: new Date().toISOString(), reviewReruns: undefined, rerunAt: undefined,
+    stage: 'review', pr, pushedSha: sha, reviewSince: new Date().toISOString(), reviewReruns: undefined, rerunAt: undefined, stuckReruns: undefined,
     // No new commit since the last review (the implementer changed nothing after an answer or a finding): the review
     // job runs again on the same head, with Yoan's answer in the PR description.
     needsReviewRerun: task.pr && sha === task.pushedSha ? true : undefined,
   });
   log(`${task.issue}: pushed ${sha.slice(0, 10)}; the reviewer reads ${pr}`);
+  // The implementer's report of a fix round goes to the PR, where the discussion of the code is (INV-96).
+  if (task.fixReport && (await prComment({ ...task, pr }, prReportBody({ issue: task.issue, report: task.fixReport, title: `Кръг ${task.round ?? ''}: отчетът на implementer` })))) {
+    updateItem(task.issue, { fixReport: undefined });
+  }
+}
+
+// A comment by the bot on the task's PR; false when GitHub refused it.
+async function prComment(task, body) {
+  const file = path.join(os.tmpdir(), `invoicely-pr-${task.issue}-comment.md`);
+  fs.writeFileSync(file, body);
+  try {
+    await gh(['pr', 'comment', task.pr, '--body-file', file], { asBot: true, cwd: repoDir(task) });
+    return true;
+  } catch (error) {
+    log(`${task.issue}: the PR comment was not written: ${error.message.split('\n')[0]}`);
+    return false;
+  } finally {
+    fs.rmSync(file, { force: true });
+  }
+}
+
+// The agents' whole report, as a PR comment before the merge (К10): Linear gets only the short summary.
+async function postReport(task) {
+  if (task.reportPosted) return;
+  const report = [
+    task.testReport ? `### test-author\n\n${task.testReport}` : '',
+    task.report ? `### implementer\n\n${task.report}` : '',
+  ].filter(Boolean).join('\n\n');
+  if (await prComment(task, prReportBody({ issue: task.issue, report }))) updateItem(task.issue, { reportPosted: true });
 }
 
 async function existingPr(task) {
@@ -601,17 +646,13 @@ async function rerunReview(task, check) {
 
 async function fixRound(task, { review = null, failed = [], conflict = null }) {
   const round = (task.round ?? 0) + 1;
-  if (round > MAX_ROUNDS) {
-    await askYoan(task, {
-      kind: 'rounds', role: 'implementer',
-      what: `ревюто или CI на ${task.pr} не минават след ${MAX_ROUNDS} кръга поправки.`,
-      todo: 'прочети последните забележки по-долу и пиши тук как да продължи implementer. Предложение: кажи коя забележка е по-важна или "поемам", ако го поемаш ти.',
-      ifNot: 'PR-ът остава отворен и не се слива.',
-      details: [review, failed.length ? `Червени проверки: ${failed.join(', ')}` : '', conflict ? `Конфликт с main в: ${conflict.join(', ')}` : ''].filter(Boolean).join('\n\n').slice(0, 3000),
-    });
+  // Rounds 1 to 5 are fixes; after the fifth the task goes to Yoan as a БЛОК with the PR link (К5).
+  const step = roundStep({ round, pr: task.pr, mention: await yoanMention(), review, failed, conflict });
+  if (step.action === 'ask') {
+    await askYoan(task, { kind: 'rounds', role: 'implementer', body: step.body });
     return;
   }
-  updateItem(task.issue, { stage: 'fix', round, message: fixMessage({ round, maxRounds: MAX_ROUNDS, review, failed, conflict }), reviewReruns: undefined, waitUntil: undefined, limitWaits: undefined, questionRetry: undefined });
+  updateItem(task.issue, { stage: 'fix', round, message: step.message, reviewReruns: undefined, waitUntil: undefined, limitWaits: undefined });
   log(`${task.issue}: fix round ${round}${review ? ' (review)' : ''}${failed.length ? ` (${failed.join(', ')})` : ''}${conflict ? ' (conflict with main)' : ''}`);
 }
 
@@ -656,13 +697,30 @@ async function processReviews() {
         continue;
       }
       updateItem(task.issue, { reviewErrors: undefined });
-      await askYoan(task, {
-        kind: 'review_stuck', role: 'reviewer', what: `runner-ът не може да продължи с ${task.pr}: GitHub или git отказват ${MAX_REVIEW_ERRORS} пъти подред.`,
-        todo: 'виж грешката по-долу и пиши тук "опитай пак", когато е наред. Предложение: "опитай пак".', ifNot: 'PR-ът стои и не се слива.',
-        details: error.message.slice(0, 1500),
-      });
+      await reviewStuck(task, null, `runner-ът не може да продължи с ${task.pr}: GitHub или git отказват ${MAX_REVIEW_ERRORS} пъти подред.`, error.message.slice(0, 1500));
     }
   }
+}
+
+// A stuck review runs once more by itself; stuck again, the task goes to Yoan (К8).
+async function reviewStuck(task, check, what, details = '') {
+  const reruns = task.stuckReruns ?? 0;
+  if (reviewStuckStep({ reruns }).action === 'ask') {
+    return askYoan(task, {
+      kind: 'review_stuck', role: 'reviewer', what,
+      todo: 'виж PR-а и пиши тук "опитай пак", когато е наред.', ifNot: 'PR-ът стои и не се слива.', details,
+    });
+  }
+  let rerun = false;
+  try {
+    rerun = await rerunReview(task, check);
+  } catch (error) {
+    log(`${task.issue}: the review job did not start again: ${error.message.split('\n')[0]}`);
+  }
+  const now = new Date().toISOString();
+  updateItem(task.issue, { stuckReruns: reruns + 1, reviewSince: now, ...(rerun ? { rerunAt: now } : {}) });
+  log(`${task.issue}: the review is stuck (${what}); the runner tries once more${rerun ? ', the review job runs again' : ''}`);
+  return undefined;
 }
 
 async function processReview(task) {
@@ -697,10 +755,7 @@ async function processReview(task) {
     }
     case 'rerun':
       if (!(await rerunReview(task, reviewCheck))) {
-        return askYoan(task, {
-          kind: 'review_stuck', role: 'reviewer', what: `ревюто на ${task.pr} трябва да се пусне пак, а runner-ът не намира job-а.`,
-          todo: 'пусни job-а review пак в PR-а или пиши тук "опитай пак". Предложение: "опитай пак".', ifNot: 'PR-ът стои и не се слива.',
-        });
+        return reviewStuck(task, reviewCheck, `ревюто на ${task.pr} трябва да се пусне пак, а runner-ът не намира job-а.`);
       }
       updateItem(task.issue, { ...d.set, rerunAt: new Date().toISOString(), reviewSince: new Date().toISOString() });
       log(`${task.issue}: the review job runs again`);
@@ -709,34 +764,47 @@ async function processReview(task) {
       updateItem(task.issue, { waitUntil: d.until, limitWaits: (task.limitWaits ?? 0) + 1 });
       log(`${task.issue}: the review waits for the Max limit; again at ${d.until}`);
       return undefined;
-    case 'question': {
-      // Without the three lines the review job runs once more, with the instruction in the PR description it reads.
-      const ask = { report: d.text, mention: await yoanMention(), noAnswer: 'PR-ът стои и не се слива.' };
-      const step = questionStep({ ...ask, retried: Boolean(task.questionRetry) });
-      if (step.action === 'retry' && (await addToPrBody(task, `## Указание на runner-а към reviewer-а\n\n${step.message}`)) && (await rerunReview(task, reviewCheck))) {
-        updateItem(task.issue, { questionRetry: true, rerunAt: new Date().toISOString(), reviewSince: new Date().toISOString() });
-        log(`${task.issue}: the reviewer asked without the three lines; the review job runs again`);
-        return undefined;
-      }
-      const body = step.action === 'ask' ? step.body : questionStep({ ...ask, retried: true }).body;
-      return askYoan(task, { kind: 'review_question', role: 'reviewer', body });
-    }
+    case 'question':
+      return reviewerQuestion(task, d.text, reviewCheck);
     case 'fix':
       return fixRound(task, { review: d.review ?? null, failed: d.failed ?? [] });
     case 'merge':
+      // The agents' whole report goes to the PR first (К10).
+      await postReport(task);
       // Only the head the reviewer passed: a push after the review would make GitHub refuse the merge.
       await gh(['pr', 'merge', task.pr, '--squash', '--match-head-commit', d.sha], { asBot: true, cwd });
       log(`${task.issue}: merged ${task.pr}`);
       return finish(task);
     default:
-      return askYoan(task, {
-        kind: 'review_stuck', role: 'reviewer', what: `${task.pr}: ${d.why}.`,
-        todo: 'виж PR-а и пиши тук "опитай пак", когато е наред. Предложение: "опитай пак".', ifNot: 'PR-ът стои и не се слива.',
-      });
+      return reviewStuck(task, reviewCheck, `${task.pr}: ${d.why}.`);
   }
 }
 
-// After the merge: the summary in the task, Done or "Чака Йоан" for the UI check, and the copy goes.
+// A reviewer's question never goes to Linear (К4): the К1 message (or, from the third question, the reviewer's own
+// proposal) goes under the PR description it reads, and the review runs again on the same head.
+async function reviewerQuestion(task, text, reviewCheck) {
+  const asked = task.asked ?? 0;
+  if (asked > SELF_DECIDE_TIMES) return reviewStuck(task, reviewCheck, `reviewer-ът пита пак за ${task.pr}, след като runner-ът му върна въпроса ${asked} пъти.`);
+  const step = questionStep({ report: text, asked });
+  const message = step.action === 'propose' ? step.message : await sourcesMessage(task);
+  let set = null;
+  const written = await editPrBody(task, (prBody) => {
+    // Within GitHub's limit for the description: the instruction comes first, so a cut takes only documents' text.
+    const room = PR_BODY_LIMIT - prBody.length - 200;
+    const fitted = message.length <= room ? message : `${message.slice(0, Math.max(0, room))}\n\n[...]`;
+    const next = reviewQuestionStep({ prBody, message: fitted });
+    set = next.set;
+    return next.prBody;
+  });
+  if (!written) return reviewStuck(task, reviewCheck, `runner-ът не може да запише указанието към reviewer-а в ${task.pr}.`);
+  ledger({ issue: task.issue, status: 'answered', kind: 'question', auto: true, role: 'reviewer', action: step.action });
+  updateItem(task.issue, { ...set, asked: asked + 1, reviewSince: new Date().toISOString() });
+  log(`${task.issue}: the reviewer asked; the runner's answer is in the PR description and the review runs again`);
+  return undefined;
+}
+
+// After the merge: the short summary in the task, Done (a UI task also gets the label for Yoan's morning check, К9),
+// and the copy goes. Done frees the tasks it blocks.
 async function finish(task) {
   ledger({ issue: task.issue, status: 'merged', pr: task.pr, branch: task.branch });
   updateItem(task.issue, null);
@@ -746,26 +814,33 @@ async function finish(task) {
     pr: task.pr, report: task.report, reviews, cost: taskCost(entries, task.issue, task.since),
     minutes: task.since ? minutesBetween(new Date(task.since), new Date()) : null,
   });
-  const want = task.ui ? 'Чака Йоан' : 'Done';
-  if (task.ui) {
-    const who = await yoanMention();
-    await comment(task.issue, `${summary}\n\n---\n\n${who ? `${who} ` : ''}**Чака:** твоята проверка на UI.\n\n**Какво да направиш:** мини стъпките от "Как проверявам" и премести задачата в Done. Ако нещо не е наред, опиши го в нова задача.\n\n**Ако не отговориш:** кодът е в main, задачата остава тук.`);
-    ledger({ issue: task.issue, status: 'needs_answer', kind: 'ui_check' });
-  } else {
-    await comment(task.issue, summary);
-  }
+  const { state, addLabels } = mergedStep({ ui: Boolean(task.ui) });
+  await comment(task.issue, summary);
   // Linear's own GitHub rules may move the task when they see the merge, within seconds: the runner's status comes after.
   await sleep(30 * 1000);
-  await setState(task.issue, want);
+  await setState(task.issue, state);
+  for (const name of addLabels) await addLabel(task.issue, name);
   await cleanup({ repo: repoDir(task), only: task.branch });
 }
 
 // --- Money ---
 
 async function budgetFor(task) {
-  const cap = task.budgetUsd ?? config.budgetUsd;
+  const start = task.budgetUsd ?? config.budgetUsd;
   const spent = taskCost(readLedger(), task.issue, task.since).sessions;
-  const left = Math.floor((cap - spent) * 100) / 100;
+  const leftOf = (c) => Math.floor((c - spent) * 100) / 100;
+  // Over the cap the runner raises it itself, up to 3 times the initial budget (К7); only above that Yoan is asked.
+  let cap = start;
+  while (leftOf(cap) < 1) {
+    const step = budgetStep({ budgetUsd: cap, initialUsd: config.budgetUsd });
+    if (step.action !== 'raise') break;
+    cap = step.budgetUsd;
+  }
+  if (cap !== start) {
+    updateItem(task.issue, { budgetUsd: cap });
+    log(`${task.issue}: over its budget; the runner raises the cap to $${cap}`);
+  }
+  const left = leftOf(cap);
   if (left >= 1) return left;
   await askYoan(task, {
     kind: 'over_budget', role: null,
@@ -818,28 +893,46 @@ async function setState(issueKey, stateName) {
   if (state) await linear('mutation($id:String!,$s:String!){issueUpdate(id:$id,input:{stateId:$s}){success}}', { id: issue.id, s: state.id });
 }
 
+// Every comment of the runner in Linear is at most 800 characters (INV-96 К11): the rest is in the PR.
 async function comment(issueKey, body) {
+  if (body.length > LINEAR_COMMENT_LIMIT) log(`linear: the comment on ${issueKey} is cut to ${LINEAR_COMMENT_LIMIT} characters`);
   try {
     const issue = (await linear('query($id:String!){issue(id:$id){id}}', { id: issueKey }))?.issue;
-    if (issue) await linear('mutation($id:String!,$b:String!){commentCreate(input:{issueId:$id,body:$b}){success}}', { id: issue.id, b: body });
+    if (issue) await linear('mutation($id:String!,$b:String!){commentCreate(input:{issueId:$id,body:$b}){success}}', { id: issue.id, b: linearText(body) });
   } catch (error) {
     log(`linear: ${error.message.slice(0, 300)}`);
   }
 }
 
-// A question in three parts that mentions Yoan (a notification on his phone) and moves the task to "Чака Йоан".
+// A label on the task, made in its team when it does not exist yet.
+async function addLabel(issueKey, name) {
+  try {
+    const issue = (await linear('query($id:String!){issue(id:$id){id team{id}}}', { id: issueKey }))?.issue;
+    if (!issue) return;
+    const found = (await linear('query($n:String!){issueLabels(first:20,filter:{name:{eq:$n}}){nodes{id team{id}}}}', { n: name }))?.issueLabels?.nodes ?? [];
+    let label = found.find((l) => !l.team || l.team.id === issue.team.id);
+    if (!label) label = (await linear('mutation($n:String!,$t:String!){issueLabelCreate(input:{name:$n,teamId:$t}){issueLabel{id}}}', { n: name, t: issue.team.id }))?.issueLabelCreate?.issueLabel;
+    if (label) await linear('mutation($id:String!,$l:String!){issueAddLabel(id:$id,labelId:$l){success}}', { id: issue.id, l: label.id });
+  } catch (error) {
+    log(`linear: ${error.message.slice(0, 300)}`);
+  }
+}
+
+// A short question that mentions Yoan (a notification on his phone) and moves the task to "Чака Йоан": at most 5
+// lines (blockBody), with the PR link; details go to the PR and the runner's log, not to Linear (INV-96).
 // The task leaves the queue; the ledger keeps it as it was, so his answer puts it back where it stopped.
-// An agent's question comes with its own body (questionStep, INV-95): the three lines on top, the report folded below.
+// An agent's БЛОК comes with its own body (questionStep).
 async function askYoan(task, { kind, role, what, todo, ifNot, details = '', body: questionComment = null }) {
   // The queue item is fresher than the copy a step holds (session ids are written there as they start).
   const snapshot = { ...task, ...readQueue().find((t) => t.issue === task.issue) };
   delete snapshot.waitUntil;
-  delete snapshot.questionRetry;
+  delete snapshot.resumeNow;
   ledger({ issue: task.issue, status: 'needs_answer', kind, role, pr: task.pr ?? null, task: snapshot });
   updateItem(task.issue, null);
-  log(`${task.issue}: waits for Yoan (${kind})`);
+  log(`${task.issue}: waits for Yoan (${kind})${details ? `:\n${details}` : ''}`);
+  if (details && task.pr) await prComment(task, prReportBody({ issue: task.issue, report: details, title: 'Подробности към въпроса в Linear' }));
   const who = await yoanMention();
-  const body = questionComment ?? `${who ? `${who} ` : ''}**Чака:** ${what}\n\n**Какво да направиш:** ${todo}\n\n**Ако не отговориш:** ${ifNot}${details ? `\n\n---\n\n${details}` : ''}`;
+  const body = questionComment ?? blockBody({ mention: who, head: 'Чака', question: what, propose: todo, noAnswer: ifNot, pr: task.pr ?? '' });
   try {
     await setState(task.issue, 'Чака Йоан');
   } catch (error) {
@@ -973,7 +1066,7 @@ function resumeAfterAnswer(last, answer) {
     case 'dispute':
       return { ...task, stage: 'tests-fix', message: `${task.message ?? ''}\n\n${said}\n\nThis settles the disagreement about the test. Change the test if the answer says so (RESULT: DONE), or keep it and say so for the implementer (RESULT: KEEP).`.trim() };
     case 'review_stuck':
-      return { ...task, stage: 'review', reviewReruns: undefined, reviewSince: new Date().toISOString() };
+      return { ...task, stage: 'review', reviewReruns: undefined, stuckReruns: undefined, reviewSince: new Date().toISOString() };
     default:
       return { ...task, message: `${said}\n\nContinue with this answer and finish the same instructions, ending with the RESULT line.` };
   }
@@ -986,11 +1079,16 @@ async function addAnswerToPr(item, last, answer) {
 
 // A section at the end of the PR's description; false when GitHub refused it.
 async function addToPrBody(item, section) {
+  return editPrBody(item, (body) => `${body}\n\n${section}\n`);
+}
+
+// The PR's description changed by `change(body)`; false when GitHub refused it.
+async function editPrBody(item, change) {
   try {
     const cwd = repoDir(item);
     const body = await gh(['pr', 'view', item.pr, '--json', 'body', '-q', '.body'], { cwd });
     const file = path.join(os.tmpdir(), `invoicely-pr-${item.issue}-answer.md`);
-    fs.writeFileSync(file, `${body}\n\n${section}\n`);
+    fs.writeFileSync(file, change(body));
     try {
       await gh(['pr', 'edit', item.pr, '--body-file', file], { asBot: true, cwd });
     } finally {
@@ -1191,12 +1289,16 @@ async function runQueue() {
       await sleep(60 * 1000);
       continue;
     }
-    updateRunnerCode();
-    await syncFromLinear();
-    await processReviews();
-    await maybeCleanup();
+    // A session whose question the runner answered itself goes on at once, before Linear, reviews or clean-up (К1).
+    const urgent = Date.now() < limitUntil ? null : nextRunnable(readQueue().filter((t) => t.resumeNow));
+    if (!urgent) {
+      updateRunnerCode();
+      await syncFromLinear();
+      await processReviews();
+      await maybeCleanup();
+    }
     const queue = readQueue();
-    const task = Date.now() < limitUntil ? null : nextRunnable(queue);
+    const task = Date.now() < limitUntil ? null : (urgent ? queue.find((t) => t.issue === urgent.issue) : null) ?? nextRunnable(queue);
     if (!task) {
       await sleep((queue.length ? 2 : 5) * 60 * 1000);
       continue;
@@ -1308,6 +1410,7 @@ async function main() {
     if (sub === 'ask' && readQueue().some((t) => t.issue === issueKey)) {
       return console.log(`${issueKey} is in the runner's queue, so its status is the runner's: write a note with \`factory linear comment\``);
     }
+    if (body.length > LINEAR_COMMENT_LIMIT) console.log(`the body has ${body.length} characters; Linear gets the first ${LINEAR_COMMENT_LIMIT} (INV-96): put the rest in GitHub and link it`);
     if (sub === 'ask') {
       const who = await yoanMention();
       await setState(issueKey, 'Чака Йоан');

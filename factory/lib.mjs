@@ -119,36 +119,123 @@ export function questionLines(report) {
   return found;
 }
 
-// The question comment: the three lines on top, the whole report folded in "Подробности" below them.
-export function questionBody({ mention = '', question, propose, noAnswer, report = '' }) {
-  const head = [
-    `${mention ? `${mention} ` : ''}**Въпрос:** ${question}`,
-    `**Предлагам:** ${propose}`,
-    `**Без отговор:** ${noAnswer}`,
-    'Отговори тук с "да", "не" или с друго.',
-  ].join('\n');
-  const details = (report ?? '').trim();
-  return details ? `${head}\n\n+++ Подробности\n\n${details}\n\n+++` : head;
+// --- The runner does not wait for Yoan (INV-96) ---
+
+// Every comment the runner writes in Linear is short: the rest is in the PR.
+export const LINEAR_COMMENT_LIMIT = 800;
+export function linearText(body) {
+  const text = String(body ?? '');
+  return text.length <= LINEAR_COMMENT_LIMIT ? text : `${text.slice(0, LINEAR_COMMENT_LIMIT - 1)}…`;
 }
 
-export const QUESTION_RETRY_MESSAGE = [
-  'Your question did not reach Yoan: your report does not end with the three lines he reads on his phone.',
-  'Keep your report, and end your final message with these three lines in Bulgarian, one short sentence each, each on its own line, then the same RESULT line:',
-  'ВЪПРОС: <the question, answerable with "да" or "не" where possible>',
-  'ПРЕДЛАГАМ: <your proposed answer>',
-  'БЕЗ ОТГОВОР: <what happens if nobody answers>',
-].join('\n');
+// One line of at most `max` characters.
+const clip = (text, max) => {
+  const line = String(text ?? '').replace(/\s+/g, ' ').trim();
+  return line.length <= max ? line : `${line.slice(0, max - 1)}…`;
+};
 
-// What the runner does with an agent's question: the comment for Yoan, or, the first time the three lines are
-// missing, one more run of the same agent with an instruction to add them.
-export function questionStep({ report, retried = false, mention = '', noAnswer = 'задачата стои.' }) {
+// The agent's line "БЛОК: <въпросът>; проверих: <източниците>" (the last one), or null when there is none or either
+// part is empty. A БЛОК is the only question that stops a task for Yoan.
+export function blockLine(report) {
+  const found = (report ?? '').split('\n').map((l) => /^[\s>*_-]*БЛОК:[*_]*\s*(.*?)\s*$/.exec(l)?.[1]).filter((t) => t !== undefined).at(-1);
+  const m = found === undefined ? null : /^(.*?);\s*проверих:\s*(.*)$/i.exec(found);
+  if (!m || !m[1].trim() || !m[2].trim()) return null;
+  return { question: m[1].trim(), checked: m[2].trim() };
+}
+
+// The comment of every question to Yoan: the mention first, at most 5 lines, at most 800 characters, the PR link
+// when there is one. head names the first line ("Въпрос", or "БЛОК"/"Чака" for the runner's own stops).
+export function blockBody({ mention = '', question, propose, noAnswer, checked = '', pr = '', head = 'Въпрос' }) {
+  const max = checked ? 140 : 200;
+  const lines = [
+    `${mention ? `${mention} ` : ''}**${head}:** ${clip(question, max)}`,
+    `**Предлагам:** ${clip(propose, max)}`,
+    `**Без отговор:** ${clip(noAnswer, max)}`,
+    ...(checked ? [`**Проверих:** ${clip(checked, max)}`] : []),
+    pr ? `PR: ${pr}` : 'Отговори тук с "да", "не" или с друго.',
+  ];
+  return linearText(lines.join('\n'));
+}
+
+// How many questions without БЛОК the runner sends back with the sources before the agent goes on with its own
+// proposal (К3: the third one is not sent back).
+export const SELF_DECIDE_TIMES = 2;
+
+// What the runner does when an agent ends with a question. asked: the questions of this task the runner already
+// answered itself. sources: selfDecideMessage(docs) from documents.mjs.
+//   { action: 'ask', body }        a БЛОК line: the comment for Yoan (К2);
+//   { action: 'self', message }    no БЛОК, asked < 2: the same session decides from the sources (К1);
+//   { action: 'propose', message } no БЛОК, asked >= 2: the session goes on with its own ПРЕДЛАГАМ (К3).
+export function questionStep({ report, asked = 0, mention = '', sources = '', pr = '' }) {
   const lines = questionLines(report);
-  if (lines) return { action: 'ask', body: questionBody({ mention, ...lines, report }) };
-  if (!retried) return { action: 'retry', message: QUESTION_RETRY_MESSAGE };
+  const block = blockLine(report);
+  if (block) {
+    return {
+      action: 'ask',
+      body: blockBody({
+        mention, question: lines?.question ?? block.question, propose: lines?.propose ?? 'няма предложение.',
+        noAnswer: lines?.noAnswer ?? 'задачата стои.', checked: block.checked, pr,
+      }),
+    };
+  }
+  if (asked < SELF_DECIDE_TIMES) return { action: 'self', message: sources };
+  const own = lines?.propose ? `your own proposal: "${lines.propose}"` : 'the answer you think is right';
+  return {
+    action: 'propose',
+    message: [
+      `The runner already sent your questions back ${asked} times; this one is not sent back. Go on with ${own}, and finish the same instructions.`,
+      'Write in your summary ("резюме") that you decided it yourself, what you decided and why, so that the reviewer and Yoan see it.',
+    ].join('\n'),
+  };
+}
+
+// Fix rounds before a PR goes to Yoan: 3, then 2 more the runner gives by itself (К5).
+export const MAX_ROUNDS = 5;
+
+// What the runner does when a PR is not PASS with green CI. round: the fix round about to start.
+export function roundStep({ round, pr, mention = '', review = null, failed = [], conflict = null }) {
+  if (round <= MAX_ROUNDS) return { action: 'fix', message: fixMessage({ round, maxRounds: MAX_ROUNDS, review, failed, conflict }) };
   return {
     action: 'ask',
-    body: questionBody({ mention, question: 'агентът спря без ясен въпрос', propose: 'прочети "Подробности" и пиши тук какво да направи.', noAnswer, report }),
+    body: blockBody({
+      mention, head: 'БЛОК',
+      question: `ревюто или CI на PR-а не минават след ${MAX_ROUNDS} кръга поправки.`,
+      propose: 'прочети последното ревю в PR-а и пиши тук коя забележка е по-важна, или "поемам".',
+      noAnswer: 'PR-ът остава отворен и не се слива.',
+      checked: failed?.length ? `червени проверки: ${failed.join(', ')}` : '',
+      pr,
+    }),
   };
+}
+
+// A reviewer's question: the К1 message goes under the PR description it reads, and the review runs again (К4).
+export function reviewQuestionStep({ prBody, message }) {
+  return { prBody: `${prBody ?? ''}\n\n## Указание на runner-а към reviewer-а\n\n${message}\n`, set: { needsReviewRerun: true } };
+}
+
+// Over budget: the cap grows by the initial budget up to 3 times it; only above that Yoan is asked (К7).
+export function budgetStep({ budgetUsd, initialUsd }) {
+  const top = 3 * initialUsd;
+  if (budgetUsd >= top) return { action: 'ask' };
+  return { action: 'raise', budgetUsd: Math.min(budgetUsd + initialUsd, top) };
+}
+
+// A stuck review runs once more by itself; stuck again, it goes to Yoan (К8).
+export function reviewStuckStep({ reruns = 0 }) {
+  return reruns < 1 ? { action: 'rerun' } : { action: 'ask' };
+}
+
+// After the merge every task is Done; a UI task gets the label for Yoan's morning check (К9).
+export function mergedStep({ ui }) {
+  return { state: 'Done', addLabels: ui ? ['Сутрешна проверка'] : [] };
+}
+
+// The agent's whole report, as a PR comment (К10). GitHub refuses a comment over about 65 536 characters.
+export function prReportBody({ issue, report, title = 'Отчетът на агентите' }) {
+  const text = String(report ?? '').trim() ? String(report) : '(няма отчет)';
+  const head = `## ${title} (${issue})\n\n`;
+  const room = 65000 - head.length;
+  return `${head}${text.length <= room ? text : `${text.slice(0, room - 6)}\n\n[...]`}`;
 }
 
 // --- GitHub ---
@@ -210,7 +297,7 @@ export function fixMessage({ round, maxRounds, review, failed = [], conflict = n
     ...(review ? [`The reviewer did not pass it. Its review:\n\n${review}`] : []),
     ...(failed.length ? [`These CI checks failed: ${failed.join(', ')}. Run the same checks here to see why.`] : []),
     ...(conflict ? [`main moved on and the PR conflicts with it. The runner started the merge of main into your branch; git left conflict markers in: ${conflict.join(', ')}. Resolve them so that both sides' changes stay, and run the tests. Do not run git commands yourself: the runner commits the merge.`] : []),
-    'Fix every blocking and critical finding and every failed check, in this worktree, under the same rules as before: do not change the tests. If a finding says a test is wrong, or you think so, end with RESULT: TEST_WRONG and the reason. If a finding needs Yoan, end with RESULT: QUESTION.',
+    'Fix every blocking and critical finding and every failed check, in this worktree, under the same rules as before: do not change the tests. If a finding says a test is wrong, or you think so, end with RESULT: TEST_WRONG and the reason. If a finding needs a decision, decide it from the task, its documents, the law (lex.bg) and НАП (nra.bg) and say so in your summary; only a critical question none of them settles ends with a "БЛОК:" line and RESULT: QUESTION.',
     'Do not commit or push: the runner does that. End with what you changed (in Bulgarian, at most 5 lines) and RESULT: DONE.',
   ].join('\n\n');
 }
@@ -315,27 +402,28 @@ export function nextRunnable(queue, now = new Date()) {
 
 const usd = (n) => `$${n.toFixed(2)}`;
 
-// The comment when the PR is merged: what was done, the PR, what the review caught, what it cost.
+// The first sentence of the report, as one line of at most 200 characters (К10). Headings and list marks are skipped.
+export function firstSentence(report) {
+  const line = String(report ?? '').split('\n').filter((l) => !/^\s*#/.test(l))
+    .map((l) => l.replace(/^[\s>*_-]+/, '').replace(/\*\*/g, '').trim()).find(Boolean);
+  if (!line) return '(агентът не даде резюме; виж PR-а)';
+  return clip(line.split(/(?<=[.!?])\s+(?=["„(]?[A-ZА-Я])/u)[0], 200);
+}
+
+// The comment when the PR is merged, at most 5 lines (К10): the PR, one sentence, the review rounds, cost and time.
+// The findings and the whole report are in the PR.
 export function summaryBody({ pr, report, reviews, cost, minutes }) {
-  const caught = reviews.filter((r) => r.verdict !== 'PASS');
-  const reviewLines = caught.length === 0
-    ? ['Ревюто мина от първия път, без забележки.']
-    : caught.flatMap((r) => [`Кръг ${r.round}: ${r.verdict}`, ...r.findings.slice(0, 5).map((f) => `  ${f}`)]);
   // From 60 minutes on, the time is shown in hours and minutes, without a zero part (INV-69).
   const hours = Math.floor(minutes / 60);
   const rest = minutes % 60;
   const time = hours === 0 ? `${minutes} мин.` : rest === 0 ? `${hours} ч.` : `${hours} ч ${rest} мин.`;
-  return [
-    `**Готово и слято.** PR: ${pr}`,
-    '',
-    '**Какво е направено**',
-    report || '(агентът не даде резюме; виж PR-а)',
-    '',
-    '**Какво хвана ревюто**',
-    ...reviewLines,
-    '',
-    `**Цена:** ${usd(cost.total)} (сесии ${usd(cost.sessions)}, ревю ${usd(cost.reviews)}), по API цена; на Max е дял от лимита.${minutes ? ` Време: ${time}` : ''}`,
-  ].join('\n');
+  const rounds = (reviews ?? []).length;
+  return linearText([
+    `Слято: ${pr}`,
+    firstSentence(report),
+    `Ревю: ${rounds} ${rounds === 1 ? 'кръг' : 'кръга'}, забележките са в PR-а`,
+    `Цена: ${usd(cost.total)} (сесии ${usd(cost.sessions)}, ревю ${usd(cost.reviews)}), по API цена.${minutes ? ` Време: ${time}` : ''}`,
+  ].join('\n'));
 }
 
 // --- One writer for the status of the runner's tasks ---

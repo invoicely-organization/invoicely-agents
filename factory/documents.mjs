@@ -105,6 +105,37 @@ export function documentsBlock(docs) {
   ].join('\n').trim();
 }
 
+// --- The sources an agent decides a question from (INV-96) ---
+
+// The Linear documents an agent checks before it asks Yoan anything; the runner reads them with linearDocument by
+// slugId. The only list of them in the runner.
+export const SOURCE_DOCUMENTS = [
+  { title: 'Discovery 1: Продукт и обхват v1', slugId: '56490ba82b5d' },
+  { title: 'Discovery 2: Счетоводни правила и данни', slugId: 'd07b8efcf7a5' },
+  { title: 'Discovery 3: AI в продукта', slugId: '08fc32d6adfb' },
+  { title: 'Discovery 4: Конкуренти, какво взимаме', slugId: '7c6c299abfc4' },
+  { title: 'Discovery 5: Отворени въпроси и следващи стъпки', slugId: '619d67ca2a83' },
+  { title: 'Константин: отговорите от 18.11.2026', slugId: 'da41bab3b199' },
+  { title: 'Въпросите към Константин: отговори по закона (25.11.2026)', slugId: '5142a796f6ea' },
+];
+
+// The message a question without a БЛОК line goes back with (INV-96 К1): decide it from the sources, and write the
+// decision and its source in the summary. docs: the task's documents and the source documents, as linearDocument
+// gives them; their whole text follows the instruction, as in a new session's prompt.
+export function selfDecideMessage(docs) {
+  const named = SOURCE_DOCUMENTS.map((d) => `"${d.title}"`).join(', ');
+  return [
+    'Your question did not go to Yoan: the runner does not wait for him. Decide it yourself from these sources, in this order:',
+    '- the documents the task links;',
+    `- Discovery 1–5 and the two documents with Константин's answers: ${named};`,
+    '- the law on lex.bg (ЗДДС, ППЗДДС, ЗСч, ЗКПО, КСО and the others) and НАП on nra.bg.',
+    'Their text is below. Then finish the same instructions with your decision. In your summary ("резюме") write what you decided and its source ("източник"), as a line "Решение: <what you decided>; източник: <the document, the article of the law or the nra.bg page>".',
+    'Only a critical question that none of these sources settles stops the task: then end with the three lines and a line "БЛОК: <the question>; проверих: <the sources you checked>", then RESULT: QUESTION.',
+    '',
+    documentsBlock(docs),
+  ].join('\n').trim();
+}
+
 // The collapsed "Документи" section of the PR description, at most `limit` characters: longer documents go in from
 // their start, with a note that they are cut.
 export function prDocumentsSection(docs, limit = 65000) {
