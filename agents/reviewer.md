@@ -131,8 +131,8 @@ Criteria
 Findings
 - critical [correctness] packages/domain/vat/purchase-cells.ts:12 - покупка без право на данъчен кредит отива в клетки 31 и 41, така ДДС-то ѝ се приспада. Fix: върни { base: 30 } с данъка в основата. Evidence: bg-vat, клетка 30. Owner: implementer.
 - critical [test-quality] packages/domain/vat/purchase-cells.test.ts:27 - тестът очаква същите грешни клетки и затова минава. Fix: очакването става { base: 30 }. Evidence: bg-vat, клетка 30. Owner: test-author.
-- critical [code-quality] apps/api/src/modules/vat/vat.service.ts:40 - formatPeriod повтаря formatPeriod от packages/domain/period/format.ts:8. Fix: ползвай функцията от domain и изтрий новата. Evidence: дублиране. Owner: implementer.
-- nit [code-quality] apps/api/src/modules/vat/vat.service.ts:52 - името `data` не казва какво носи. Fix: `purchaseLines`.</response>
+- critical [code-quality] apps/api/src/modules/vat/vat.service.ts:40 - formatPeriod повтаря функция, която вече я има. Fix: ползвай функцията от domain и изтрий новата. Evidence: packages/domain/period/format.ts:8 прави същото. Owner: implementer.
+- nit [code-quality] apps/api/src/modules/vat/vat.service.ts:52 - името `data` не казва какво носи. Fix: `purchaseLines`. Evidence: на ред 55 се чете като редове на покупки.</response>
 </example>
 <example name="bad">
 <input>The same diff.</input>

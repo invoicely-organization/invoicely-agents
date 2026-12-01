@@ -51,13 +51,13 @@ export function parseFinding(line) {
 
 // The three parts of a finding's text (Yoan, 01.12.2026: "short explanation, fix, evidence"): what is wrong, what has
 // to change, and what proves it (the criterion, the rule, the existing place, a failing input). "Rule:" is the older
-// word for the evidence. The rest of the line (Owner: ...) stays with the part it follows.
+// word for the evidence. "Owner:" (who can fix it) is a part of its own, shown at the end of the comment.
 export function findingParts(text) {
-  const parts = { explanation: '', fix: '', evidence: '' };
-  const KEYS = { 'fix:': 'fix', 'evidence:': 'evidence', 'rule:': 'evidence' };
+  const parts = { explanation: '', fix: '', evidence: '', owner: '' };
+  const KEYS = { 'fix:': 'fix', 'evidence:': 'evidence', 'rule:': 'evidence', 'owner:': 'owner' };
   let key = 'explanation';
-  for (const piece of String(text ?? '').split(/\s+(?=(?:Fix|Evidence|Rule):)/i)) {
-    const label = /^(Fix|Evidence|Rule):\s*/i.exec(piece);
+  for (const piece of String(text ?? '').split(/\s+(?=(?:Fix|Evidence|Rule|Owner):)/i)) {
+    const label = /^(Fix|Evidence|Rule|Owner):\s*/i.exec(piece);
     if (label) key = KEYS[label[0].trim().toLowerCase()];
     const body = (label ? piece.slice(label[0].length) : piece).trim();
     parts[key] = parts[key] ? `${parts[key]} ${body}` : body;
@@ -67,11 +67,12 @@ export function findingParts(text) {
 
 // The comment on the line of a finding: its level and dimension, then the three parts, each on a line of its own.
 export function findingComment(found) {
-  const { explanation, fix, evidence } = findingParts(found.text);
+  const { explanation, fix, evidence, owner } = findingParts(found.text);
   return [
     `**${found.word}${found.dimension ? ` · ${found.dimension}` : ''}**: ${explanation}`,
     ...(fix ? [`**Поправка:** ${fix}`] : []),
     ...(evidence ? [`**Доказателство:** ${evidence}`] : []),
+    ...(owner ? [`За: ${owner.replace(/\.$/, '')}`] : []),
   ].join('\n\n');
 }
 
@@ -79,11 +80,12 @@ export function findingComment(found) {
 export const findingLevel = (line) => parseFinding(line)?.level ?? null;
 
 // How many findings of each level the review's text has.
-export function countFindings(text) {
+export function countFindings(text, dimension = undefined) {
   const counts = { critical: 0, nitNow: 0, nit: 0, suggestion: 0 };
   for (const line of (text ?? '').split('\n')) {
-    const level = findingLevel(line);
-    if (level) counts[level] += 1;
+    const found = parseFinding(line);
+    // With a dimension given, only its findings; null asks for the findings that name none.
+    if (found && (dimension === undefined || found.dimension === dimension)) counts[found.level] += 1;
   }
   return counts;
 }
@@ -118,21 +120,26 @@ export function unmetCriteria(text) {
 // The findings and the score of each dimension: 1 with no finding, less by the same weights as the whole review. A
 // finding without a dimension is counted in the review's score but in no row.
 export function dimensionScores(text, weights = REVIEW_SCORE) {
-  const rows = Object.fromEntries(DIMENSIONS.map((d) => [d, { critical: 0, nitNow: 0, nit: 0, suggestion: 0 }]));
-  for (const line of (text ?? '').split('\n')) {
-    const found = parseFinding(line);
-    if (found?.dimension) rows[found.dimension][found.level] += 1;
-  }
-  return DIMENSIONS.map((dimension) => ({ dimension, counts: rows[dimension], score: reviewScore(rows[dimension], weights) }));
+  return DIMENSIONS.map((dimension) => {
+    const counts = countFindings(text, dimension);
+    return { dimension, counts, score: reviewScore(counts, weights) };
+  });
 }
 
 // The table the review's body shows under its head line, in Bulgarian.
 export function dimensionTable(text, weights = REVIEW_SCORE) {
   const words = (c) => [[c.critical, 'critical'], [c.nitNow, 'nit-now'], [c.nit, 'nit'], [c.suggestion, 'suggestion']]
     .filter(([n]) => n > 0).map(([n, word]) => `${n} ${word}`).join(', ') || 'няма';
+  const row = (name, counts) => `| ${name} | ${scoreText(reviewScore(counts, weights))} | ${words(counts)} |`;
+  // What the six rows do not show still counts in the score above them, so it gets a row of its own: findings that
+  // name no dimension, and the critical the job adds for a criterion marked "не".
+  const outside = countFindings(text, null);
+  if (unmetCriteria(text) > 0 && countFindings(text).critical === 0) outside.critical += 1;
+  const hasOutside = outside.critical + outside.nitNow + outside.nit + outside.suggestion > 0;
   return [
     '| Измерение | Оценка | Бележки |', '| --- | --- | --- |',
-    ...dimensionScores(text, weights).map((r) => `| ${DIMENSION_NAMES[r.dimension]} (${r.dimension}) | ${scoreText(r.score)} | ${words(r.counts)} |`),
+    ...dimensionScores(text, weights).map((r) => row(`${DIMENSION_NAMES[r.dimension]} (${r.dimension})`, r.counts)),
+    ...(hasOutside ? [row('Без измерение', outside)] : []),
   ].join('\n');
 }
 

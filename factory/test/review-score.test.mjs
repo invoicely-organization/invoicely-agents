@@ -229,6 +229,10 @@ test('the review body shows the six dimensions with score and findings under its
   assert.ok(body.includes('| Дизайн (design) | 0,85 | 1 nit-now, 1 nit |'));
   assert.ok(body.includes('| Обхват (scope) | 1,00 | няма |'));
   assert.equal(dimensionTable('Findings\nnone').split('\n').length, 8); // head, rule and the six rows
+  // what is in no dimension still shows: a finding without one, and the critical for a criterion marked "не"
+  assert.ok(body.includes('| Без измерение | 0,95 | 1 nit, 1 suggestion |'));
+  assert.ok(dimensionTable('Criteria\nК3. Нещо - не - a.ts:1\n\nFindings\nnone').includes('| Без измерение | 0,50 | 1 critical |'));
+  assert.deepEqual(countFindings(DIM_REVIEW, 'design'), { critical: 0, nitNow: 1, nit: 1, suggestion: 0 });
   // a review that did not finish has no table
   assert.ok(!reviewBody({ verdict: 'LIMIT', text: 'x', costUsd: 0, sha: 'abc' }).includes('Измерение'));
 });
@@ -243,10 +247,10 @@ test('the reviewer is told the six dimensions, that every finding names one, and
 test('the comment on a line is short and has three parts: the explanation, the fix and the evidence', () => {
   const line = '- critical [security] apps/api/src/a.ts:12 - една кантора чете фирмите на друга. Fix: добави проверка по workspace_id. Evidence: К4; заявката на ред 12 няма филтър. Owner: implementer.';
   const found = parseFinding(line);
-  assert.deepEqual(findingParts(found.text), { explanation: 'една кантора чете фирмите на друга.', fix: 'добави проверка по workspace_id.', evidence: 'К4; заявката на ред 12 няма филтър. Owner: implementer.' });
-  assert.equal(findingComment(found), '**critical · security**: една кантора чете фирмите на друга.\n\n**Поправка:** добави проверка по workspace_id.\n\n**Доказателство:** К4; заявката на ред 12 няма филтър. Owner: implementer.');
+  assert.deepEqual(findingParts(found.text), { explanation: 'една кантора чете фирмите на друга.', fix: 'добави проверка по workspace_id.', evidence: 'К4; заявката на ред 12 няма филтър.', owner: 'implementer.' });
+  assert.equal(findingComment(found), '**critical · security**: една кантора чете фирмите на друга.\n\n**Поправка:** добави проверка по workspace_id.\n\n**Доказателство:** К4; заявката на ред 12 няма филтър.\n\nЗа: implementer');
   // "Rule:" of older reviews is read as the evidence, in whatever order the parts come
-  assert.deepEqual(findingParts('повтаря formatPeriod. Rule: packages/domain/period/format.ts:8. Fix: ползвай общата.'), { explanation: 'повтаря formatPeriod.', fix: 'ползвай общата.', evidence: 'packages/domain/period/format.ts:8.' });
+  assert.deepEqual(findingParts('повтаря formatPeriod. Rule: packages/domain/period/format.ts:8. Fix: ползвай общата.'), { explanation: 'повтаря formatPeriod.', fix: 'ползвай общата.', evidence: 'packages/domain/period/format.ts:8.', owner: '' });
   // a finding with the explanation alone is a comment of one line
   assert.equal(findingComment(parseFinding('- nit a.ts:1 - името data не казва нищо.')), '**nit**: името data не казва нищо.');
 });
