@@ -108,7 +108,7 @@ export function reviewBody({ verdict, text, costUsd, sha, score = null, counts =
   return [
     score === null ? head : `${head} · оценка ${scoreText(score)}${accepted}`, '',
     // The six dimensions with their scores, for a reader who opens only the top of the review.
-    ...(score === null ? [] : [dimensionTable(text), '']),
+    ...(score === null ? [] : [dimensionTable(text, { counts: counts ?? undefined }), '']),
     (text ?? '').replace(/<!--|-->/g, '').slice(0, 60000), '',
     `<sub>Цена на прегледа: $${costUsd.toFixed(2)} по API цена (дял от лимита на Max).</sub>`,
     `<!-- invoicely-review verdict=${verdict} sha=${sha} cost=${costUsd.toFixed(4)}${scored} -->`,

@@ -231,7 +231,8 @@ test('the review body shows the six dimensions with score and findings under its
   assert.equal(dimensionTable('Findings\nnone').split('\n').length, 8); // head, rule and the six rows
   // what is in no dimension still shows: a finding without one, and the critical for a criterion marked "не"
   assert.ok(body.includes('| Без измерение | 0,95 | 1 nit, 1 suggestion |'));
-  assert.ok(dimensionTable('Criteria\nК3. Нещо - не - a.ts:1\n\nFindings\nnone').includes('| Без измерение | 0,50 | 1 critical |'));
+  const unmet = 'Criteria\nК3. Нещо - не - a.ts:1\n\nFindings\nnone';
+  assert.ok(dimensionTable(unmet, { counts: scoredVerdict({ reviewerVerdict: 'PASS', text: unmet }).counts }).includes('| Без измерение | 0,50 | 1 critical |'));
   assert.deepEqual(countFindings(DIM_REVIEW, 'design'), { critical: 0, nitNow: 1, nit: 1, suggestion: 0 });
   // a review that did not finish has no table
   assert.ok(!reviewBody({ verdict: 'LIMIT', text: 'x', costUsd: 0, sha: 'abc' }).includes('Измерение'));

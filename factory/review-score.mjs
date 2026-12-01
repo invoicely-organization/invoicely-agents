@@ -117,8 +117,7 @@ export function unmetCriteria(text) {
   return (text ?? '').split('\n').filter((line) => /^\s*К\d+\..*\s-\s+не\s+-\s/.test(line)).length;
 }
 
-// The findings and the score of each dimension: 1 with no finding, less by the same weights as the whole review. A
-// finding without a dimension is counted in the review's score but in no row.
+// The findings and the score of each dimension: 1 with no finding, less by the same weights as the whole review.
 export function dimensionScores(text, weights = REVIEW_SCORE) {
   return DIMENSIONS.map((dimension) => {
     const counts = countFindings(text, dimension);
@@ -126,20 +125,19 @@ export function dimensionScores(text, weights = REVIEW_SCORE) {
   });
 }
 
-// The table the review's body shows under its head line, in Bulgarian.
-export function dimensionTable(text, weights = REVIEW_SCORE) {
-  const words = (c) => [[c.critical, 'critical'], [c.nitNow, 'nit-now'], [c.nit, 'nit'], [c.suggestion, 'suggestion']]
-    .filter(([n]) => n > 0).map(([n, word]) => `${n} ${word}`).join(', ') || 'няма';
-  const row = (name, counts) => `| ${name} | ${scoreText(reviewScore(counts, weights))} | ${words(counts)} |`;
-  // What the six rows do not show still counts in the score above them, so it gets a row of its own: findings that
-  // name no dimension, and the critical the job adds for a criterion marked "не".
-  const outside = countFindings(text, null);
-  if (unmetCriteria(text) > 0 && countFindings(text).critical === 0) outside.critical += 1;
-  const hasOutside = outside.critical + outside.nitNow + outside.nit + outside.suggestion > 0;
+// The table the review's body shows under its head line, in Bulgarian. `counts` are the review's own counts, as
+// scoredVerdict gave them: whatever they hold beyond the six rows (a finding that names no dimension, the critical
+// the job adds for a criterion marked "не") gets a row "Без измерение", so the rows always add up to the score.
+export function dimensionTable(text, { counts = countFindings(text), weights = REVIEW_SCORE } = {}) {
+  const LEVELS = [['critical', 'critical'], ['nitNow', 'nit-now'], ['nit', 'nit'], ['suggestion', 'suggestion']];
+  const words = (c) => LEVELS.filter(([key]) => c[key] > 0).map(([key, word]) => `${c[key]} ${word}`).join(', ') || 'няма';
+  const row = (name, c) => `| ${name} | ${scoreText(reviewScore(c, weights))} | ${words(c)} |`;
+  const rows = dimensionScores(text, weights);
+  const outside = Object.fromEntries(LEVELS.map(([key]) => [key, Math.max(0, (counts[key] ?? 0) - rows.reduce((sum, r) => sum + r.counts[key], 0))]));
   return [
     '| Измерение | Оценка | Бележки |', '| --- | --- | --- |',
-    ...dimensionScores(text, weights).map((r) => row(`${DIMENSION_NAMES[r.dimension]} (${r.dimension})`, r.counts)),
-    ...(hasOutside ? [row('Без измерение', outside)] : []),
+    ...rows.map((r) => row(`${DIMENSION_NAMES[r.dimension]} (${r.dimension})`, r.counts)),
+    ...(LEVELS.some(([key]) => outside[key] > 0) ? [row('Без измерение', outside)] : []),
   ].join('\n');
 }
 
