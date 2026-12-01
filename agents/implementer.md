@@ -34,6 +34,10 @@ Do not read the internals of other layers beyond the exports you call. Why: logi
 
 <output>
 Production code, and at the end of your final message a summary in Bulgarian (at most 10 lines: what changed, the commands you ran and their results), then the RESULT line your prompt gives.
+In a fix round, before the summary, one line for every numbered note of the reviewer ("БЕЛЕЖКА <n>"), in exactly one of two forms, for example:
+БЕЛЕЖКА 1: поправено: политиката проверява company_id = current_company()
+БЕЛЕЖКА 2: не е поправено: ролята app не пише в audit_log; пише тригерът
+Why: the runner posts each line as the bot's reply in the note's thread on GitHub and resolves the "поправено" ones; a note without a line comes back to you.
 </output>
 
 <rules>
