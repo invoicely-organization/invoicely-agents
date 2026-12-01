@@ -33,16 +33,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { mergeInProgress, policyViolations, unmergedFiles } from './git-check.mjs';
+import { conflictSides, mergeInProgress, policyViolations, settleConflicts, unmergedFiles } from './git-check.mjs';
 import { appSettings, installationToken, sessionEnv, writeGhConfig } from './github-app.mjs';
 import { documentsBlock, linearDocument, linearGlossary, prDocumentsSection, selfDecideMessage, sessionGate, SOURCE_DOCUMENTS, taskDocuments } from './documents.mjs';
 import { cleanupSummary, oldLogs, parseWorktrees, planCleanup } from './janitor.mjs';
 import { linearClient, mention } from './linear.mjs';
-import { answerAfter, planFromReady } from './linear-sync.mjs';
+import { allPages, answerAfter, planFromReady } from './linear-sync.mjs';
 import { boundsFindings, outOfBounds, prRoleSection, roleGate, rolePrompt } from './role-rules.mjs';
 import {
-  blockBody, budgetAnswer, budgetStep, classify, entryCosts, fillTemplate, findingLines, isReviewCheck, LINEAR_COMMENT_LIMIT, limitWaitEntry, linearText,
-  maxSessionsOf, mergedStep, minutesBetween, newQueueEntry, parseOutcome, parseResult, prReportBody, questionStep, retryAt, reviewDecision,
+  ANSWER_POLL_MS, answerFirst, blockBody, budgetAnswer, budgetStep, conflictStep, guardMessage, interruptedItem, RESTART_WAIT_MS, restartStep, classify, entryCosts, fillTemplate, findingLines, isReviewCheck, LINEAR_COMMENT_LIMIT, limitWaitEntry, linearText,
+  MAX_CONFLICT_TRIES, maxSessionsOf, mergedStep, minutesBetween, newQueueEntry, parseOutcome, parseResult, prReportBody, questionStep, retryAt, reviewDecision,
   reviewQuestionStep, reviewStuckStep, reviewText, roundStep, runnableBatch, servicePlist, sessionArgs, sessionModel, sessionsLine, statusAction,
   statusLines, stoppedTaskPlan, summaryBody, taskCost, transcriptFile,
 } from './lib.mjs';
@@ -298,6 +298,9 @@ function lock(issue) {
 // Where Claude Code's own installer puts claude (~/.local/bin, since 25.11 on this Mac), before the service's PATH.
 const SESSION_PATH = (base) => [config.nodeBin, path.join(HOME, '.local', 'bin'), base].filter(Boolean).join(':');
 
+// The claude processes that run now and the copy each runs in, so that a restart for new code can stop them (INV-186 К5).
+const sessionChildren = new Map();
+
 function runClaude(args, cwd, logFile, role, onStart = () => {}) {
   return new Promise((resolve) => {
     const env = { ...process.env };
@@ -311,11 +314,13 @@ function runClaude(args, cwd, logFile, role, onStart = () => {}) {
     // Marks the agent's session: the runner's own CLI refuses to run inside it (see main).
     env.INVOICELY_AGENT_SESSION = '1';
     const child = spawn('claude', args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    sessionChildren.set(child, cwd);
     let stdout = '';
     let done = false;
     const finish = (result) => {
       if (done) return;
       done = true;
+      sessionChildren.delete(child);
       out.end();
       resolve(result);
     };
@@ -495,12 +500,14 @@ async function sourceDocs(task) {
   return docs;
 }
 
-// A session that wrote outside its role gets one chance to put the files back; then Yoan is asked.
-async function guardFailed(task, role, violations) {
+// A session that wrote outside its role gets one chance to put the files back; then Yoan is asked. A conflict with main
+// left at the same time is its own sentence in the message (INV-186 К4) and counts as one of its tries.
+async function guardFailed(task, role, violations, conflicts = []) {
   if (!task.guardRetry) {
     updateItem(task.issue, {
       guardRetry: 1,
-      message: `The runner's check of your changes found files outside your role: ${violations.join('; ')}. Put them back as they were (git checkout or delete new files) and finish the same instructions without them, ending with the RESULT line.`,
+      message: guardMessage({ violations, conflicts }),
+      ...(conflicts.length ? { conflictTries: (task.conflictTries ?? 0) + 1 } : {}),
     });
     log(`${task.issue}: ${role} wrote outside its role; one more try`);
     return;
@@ -547,10 +554,11 @@ async function stepCode(task) {
   const before = git(wt, ['rev-parse', 'HEAD']);
   const r = await runSession(task, 'implementer', wt, await budgetFor(task));
   if (await settleSession(task, 'implementer', r)) return;
+  // A conflict is resolved by its content: files without markers are staged here, before the check (INV-186 К10).
+  const { unresolved } = mergeInProgress(wt) ? settleConflicts(wt) : { unresolved: [] };
   const violations = guardViolations(wt, before, 'implementer');
-  const unresolved = unmergedFiles(wt);
-  if (unresolved.length) violations.push(`the merge of main still has conflicts in ${unresolved.join(', ')}`);
-  if (violations.length) return guardFailed(task, 'implementer', violations);
+  if (violations.length) return guardFailed(task, 'implementer', violations, unresolved);
+  if (unresolved.length) return conflictLeft(task, wt, unresolved);
   if (r.status === 'test_wrong') {
     // The implementer's work so far is kept in a commit, so that test-author's diff is only its own.
     await commitAll(wt, `${task.issue}: work in progress, before test-author's answer`);
@@ -583,8 +591,62 @@ async function stepCode(task) {
     });
     return;
   }
-  updateItem(task.issue, { stage: 'publish', message: undefined, guardRetry: undefined, ...(task.stage === 'code' ? { report: r.report } : { fixReport: r.report }) });
+  updateItem(task.issue, {
+    stage: 'publish', message: undefined, guardRetry: undefined, conflictTries: undefined, freshConflict: undefined,
+    ...(task.stage === 'code' ? { report: r.report } : { fixReport: r.report }),
+  });
   await publish(readQueue().find((t) => t.issue === task.issue));
+}
+
+// A conflict with main the implementer's session left (INV-186): the same session gets the conflict message up to 3
+// times (К1); then the runner merges main again and, with a conflict again, starts a new implementer session with both
+// versions of each file (К2); only when that session leaves it too does Yoan get a БЛОК (К3).
+async function conflictLeft(task, wt, files) {
+  const tries = task.conflictTries ?? 0;
+  const fresh = Boolean(task.freshConflict);
+  const ask = { files, tries, fresh, pr: task.pr ?? '', mention: await yoanMention() };
+  let step = conflictStep(ask);
+  if (step.action === 'fresh') {
+    const again = await mergeMainAgain(task, wt);
+    if (again.merged) {
+      updateItem(task.issue, { stage: 'publish', message: undefined, guardRetry: undefined, conflictTries: undefined, freshConflict: undefined });
+      log(`${task.issue}: main merged again without conflicts`);
+      await publish(readQueue().find((t) => t.issue === task.issue));
+      return;
+    }
+    step = conflictStep({ ...ask, files: again.conflicts, sides: conflictSides(wt, again.conflicts) });
+  }
+  if (step.action === 'ask') {
+    await askYoan(task, { kind: 'conflict', role: 'implementer', body: step.body, details: `conflict with main in ${files.join(', ')}` });
+    return;
+  }
+  if (step.action === 'fresh') {
+    updateItem(task.issue, {
+      message: step.message, freshConflict: true, conflictTries: undefined, resumeNow: true,
+      sessions: { ...(task.sessions ?? {}), implementer: undefined },
+    });
+    log(`${task.issue}: the conflict with main stayed after ${tries} tries; main merged again, a new implementer session gets both sides`);
+    return;
+  }
+  updateItem(task.issue, { conflictTries: tries + 1, message: step.message, resumeNow: true });
+  log(`${task.issue}: the merge of main still has conflicts in ${files.join(', ')}; back to the same session (${tries + 1}/${MAX_CONFLICT_TRIES})`);
+}
+
+// The merge of main started over from the branch's last commit: the conflict work of the session that did not
+// finish it is dropped, and the new session starts from git's markers.
+async function mergeMainAgain(task, wt) {
+  const env = await botEnv();
+  if (mergeInProgress(wt)) git(wt, ['merge', '--abort'], env);
+  git(wt, ['reset', '-q', '--hard', 'HEAD'], env);
+  git(wt, ['fetch', '-q', 'origin'], env);
+  try {
+    git(wt, [...NO_HOOKS, 'merge', '-q', '--no-edit', 'origin/main'], env);
+    return { merged: true };
+  } catch {
+    const conflicts = unmergedFiles(wt);
+    if (conflicts.length) return { conflicts };
+    throw new Error('git merge origin/main failed without conflicts');
+  }
 }
 
 // Push and PR, apart from the session: when GitHub fails here, the runner tries again without a new session.
@@ -1044,12 +1106,16 @@ function freeBranch(task) {
 
 const ISSUE_FIELDS = 'id identifier title description branchName state{name type} labels{nodes{name}} inverseRelations{nodes{type issue{identifier state{type}}}}';
 
+// One page of 50 of the team's issues in a state, as allPages reads them (INV-186 К7); null without Linear.
+function issuesPage(state, fields) {
+  const query = `query($team:String!,$after:String){issues(first:50,after:$after,filter:{team:{key:{eq:$team}},state:{name:{eq:"${state}"}}}){nodes{${fields}} pageInfo{hasNextPage endCursor}}}`;
+  return (after) => linear(query, { team: config.linearTeam, after }).then((data) => data?.issues ?? null);
+}
+
 // Tasks Yoan moved to Ready go into the queue; a task blocked by an open one stays in Ready until it is free.
-async function takeReady() {
-  const data = await linear(`query($team:String!){issues(first:50,filter:{team:{key:{eq:$team}},state:{name:{eq:"Ready"}}}){nodes{${ISSUE_FIELDS}}}}`, { team: config.linearTeam });
-  if (!data) return;
+async function takeReady(readyIssues) {
   const known = new Set([...readQueue().map((t) => t.issue), ...activeLocks()]);
-  const { add, wait } = planFromReady(data.issues.nodes, known);
+  const { add, wait } = planFromReady(readyIssues, known);
   const entries = readLedger();
   for (const { text, ...task } of add) {
     if (!config.repos[task.repo] || !fs.existsSync(config.repos[task.repo])) {
@@ -1101,16 +1167,14 @@ async function takeReady() {
   for (const { issue, why } of wait) logOnce(`wait:${issue}:${why}`, `linear: ${issue} stays in Ready (${why})`);
 }
 
-// Yoan's answer in Linear puts the task back where it stopped.
+// Yoan's answer in Linear puts the task back where it stopped, first in the queue (INV-186 К8).
+let yoanId;
 async function takeAnswers() {
-  const data = await linear(
-    'query($team:String!){issues(first:50,filter:{team:{key:{eq:$team}},state:{name:{eq:"Чака Йоан"}}}){nodes{identifier comments(last:30){nodes{body createdAt user{id}}}}}}',
-    { team: config.linearTeam },
-  );
-  if (!data) return;
-  const yoanId = (await linear('{viewer{id}}', {}, { asYoan: true }))?.viewer?.id;
+  const waiting = await allPages(issuesPage('Чака Йоан', 'identifier comments(last:30){nodes{body createdAt user{id}}}'));
+  if (!waiting.length) return;
+  yoanId ??= (await linear('{viewer{id}}', {}, { asYoan: true }))?.viewer?.id;
   const entries = readLedger();
-  for (const issue of data.issues.nodes) {
+  for (const issue of waiting) {
     if (readQueue().some((t) => t.issue === issue.identifier)) continue;
     const last = [...entries].reverse().find((e) => e.issue === issue.identifier && ['needs_answer', 'answered', 'merged', 'stopped'].includes(e.status));
     if (last?.status !== 'needs_answer' || !last.task || last.kind === 'ui_check') continue;
@@ -1124,7 +1188,7 @@ async function takeAnswers() {
       continue;
     }
     if (last.kind === 'review_question') await addAnswerToPr(item, last, answer);
-    writeQueue([item, ...readQueue()]);
+    writeQueue(answerFirst([...readQueue(), item], item.issue));
     await setState(issue.identifier, item.stage === 'review' ? 'In Review' : 'In Progress');
     log(`linear: ${issue.identifier} goes on with Yoan's answer (${last.kind})`);
   }
@@ -1132,7 +1196,7 @@ async function takeAnswers() {
 
 // Where a task goes on after Yoan's answer, by what it waited for; null when he stops it or takes it over.
 function resumeAfterAnswer(last, answer) {
-  const task = { ...last.task, guardRetry: undefined };
+  const task = { ...last.task, guardRetry: undefined, conflictTries: undefined, freshConflict: undefined };
   const said = `Yoan answered in Linear:\n\n${answer}`;
   if (/^(поемам|спри)[\s.!]*$/iu.test(answer.trim())) return null;
   switch (last.kind) {
@@ -1207,8 +1271,8 @@ async function syncFromLinear() {
   if (Date.now() - lastSync < 5 * 60 * 1000) return;
   lastSync = Date.now();
   try {
-    await takeAnswers();
-    await takeReady();
+    // Every page of Ready (INV-186 К7); Yoan's answers are read by runQueue on every round.
+    await takeReady(await allPages(issuesPage('Ready', ISSUE_FIELDS)));
     await reconcileStatuses();
   } catch (error) {
     log(`linear sync: ${error.message.slice(0, 300)}`);
@@ -1326,7 +1390,7 @@ async function maybeCleanup() {
 // Before each round: the main checkout follows origin/main, so that merged changes to the runner and the agents take
 // effect. When the runner's own code changed, a runner under launchd exits and launchd starts the new code.
 function updateRunnerCode() {
-  if (!RUNS_FROM_REPO || !startCommit || restartWanted) return;
+  if (!RUNS_FROM_REPO || !startCommit || restartSince != null) return;
   try {
     const branch = git(AGENTS_REPO, ['symbolic-ref', '--short', 'HEAD']);
     const dirty = git(AGENTS_REPO, ['status', '--porcelain', '--untracked-files=no']) !== '';
@@ -1338,8 +1402,8 @@ function updateRunnerCode() {
     git(AGENTS_REPO, ['merge', '-q', '--ff-only', 'origin/main']);
     if (git(AGENTS_REPO, ['diff', '--name-only', startCommit, 'HEAD', '--', 'factory/', 'hooks/lib/']) === '') return;
     if (process.env.INVOICELY_SERVICE === '1') {
-      // Sessions in progress finish first: runQueue starts no new one and exits when none runs.
-      restartWanted = true;
+      // Sessions in progress get up to 5 minutes to finish: runQueue starts no new one meanwhile (INV-186 К5).
+      restartSince = Date.now();
       return;
     }
     logOnce(`code:${git(AGENTS_REPO, ['rev-parse', 'HEAD'])}`, 'the runner code changed in main; restart the runner to use it');
@@ -1356,8 +1420,9 @@ let limitUntil = 0;
 const running = new Map();
 // A step that could not even start is tried again after this time (ms), without holding a session.
 const retryAfter = new Map();
-// The runner's code changed in main: no new step starts, and the runner exits once none runs.
-let restartWanted = false;
+// When the runner saw its code change in main (ms), or null: no new step starts, and the runner exits once none runs
+// or after RESTART_WAIT_MS (INV-186 К5).
+let restartSince = null;
 // Wakes runQueue's wait when a step ends, so that the next task takes its place at once (К1). A step that ends while
 // runQueue is busy elsewhere makes its next wait end at once.
 let woken = false;
@@ -1439,16 +1504,35 @@ function nextBatch(queue, onlyUrgent = false) {
   return [...urgent, ...rest];
 }
 
+// The restart for new code (INV-186 К5, К6): the sessions still running after 5 minutes are stopped, and their queue
+// items resume the same session with CONTINUE after the restart, at the same step. A step whose claude has not started
+// keeps its message for the next try.
+function restartNow(step) {
+  if (step.stop) {
+    const copies = new Set(sessionChildren.values());
+    writeQueue(readQueue().map((t) => (running.has(t.issue) && copies.has(copyPath(t)) ? interruptedItem(t, CONTINUE) : t)));
+    for (const child of sessionChildren.keys()) child.kill('SIGTERM');
+    log(step.line);
+  }
+  log('the runner code changed in main; exiting so that launchd starts the new code');
+  process.exit(0);
+}
+
 async function runQueue() {
   log(`the runner starts; up to ${maxSessionsOf(config)} sessions at once`);
   for (;;) {
-    if (restartWanted) {
-      if (running.size === 0) {
-        log('the runner code changed in main; exiting so that launchd starts the new code');
-        process.exit(0);
-      }
-      logOnce(`restart:${running.size}`, `the runner code changed in main; it restarts when the ${sessionsLine(running.size)} end`);
-      await nap(60 * 1000);
+    // Yoan's answers on every round, whatever runs: an answered task goes first in the queue (INV-186 К8).
+    try {
+      await takeAnswers();
+    } catch (error) {
+      log(`linear answers: ${error.message.slice(0, 300)}`);
+    }
+    const restart = restartStep({ wantedSince: restartSince, now: Date.now(), running: running.size });
+    if (restart.action === 'restart') restartNow(restart);
+    if (restart.action === 'drain') {
+      const left = RESTART_WAIT_MS - (Date.now() - restartSince);
+      logOnce(`restart:${running.size}`, `the runner code changed in main; it restarts when the ${sessionsLine(running.size)} end, at most in ${Math.ceil(left / 60000)} min`);
+      await nap(Math.max(1000, Math.min(left, ANSWER_POLL_MS)));
       continue;
     }
     if (fs.existsSync(PAUSED)) {
@@ -1459,7 +1543,7 @@ async function runQueue() {
     // A session whose question the runner answered itself goes on at once, before Linear, reviews or clean-up (К1).
     if (nextBatch(readQueue(), true).length === 0) {
       updateRunnerCode();
-      if (restartWanted) continue;
+      if (restartSince != null) continue;
       await syncFromLinear();
       await processReviews();
       await maybeCleanup();
@@ -1468,7 +1552,8 @@ async function runQueue() {
     const batch = nextBatch(queue);
     for (const task of batch) startStep(task);
     if (batch.length) log(sessionsLine(running.size));
-    await nap((queue.length || running.size ? 2 : 5) * 60 * 1000);
+    // At most ANSWER_POLL_MS, so that an answer is read within a minute (К8).
+    await nap(ANSWER_POLL_MS);
   }
 }
 
