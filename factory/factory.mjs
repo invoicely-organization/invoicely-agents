@@ -33,7 +33,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { conflictSides, mergeInProgress, policyViolations, settleConflicts, unmergedFiles } from './git-check.mjs';
+import { conflictDetails, conflictOwners, conflictSides, mergeInProgress, openConflicts, policyViolations, settleConflicts, unmergedFiles } from './git-check.mjs';
 import { appSettings, installationToken, sessionEnv, writeGhConfig } from './github-app.mjs';
 import { documentsBlock, linearDocument, linearGlossary, prDocumentsSection, selfDecideMessage, sessionGate, SOURCE_DOCUMENTS, taskDocuments } from './documents.mjs';
 import { cleanupSummary, oldLogs, parseWorktrees, planCleanup } from './janitor.mjs';
@@ -41,10 +41,10 @@ import { linearClient, mention } from './linear.mjs';
 import { allPages, answerAfter, planFromReady } from './linear-sync.mjs';
 import { boundsFindings, outOfBounds, prRoleSection, roleGate, rolePrompt } from './role-rules.mjs';
 import {
-  ANSWER_POLL_MS, answerFirst, blockBody, budgetAnswer, budgetStep, conflictStep, guardMessage, interruptedItem, RESTART_WAIT_MS, restartStep, classify, entryCosts, fillTemplate, findingLines, isReviewCheck, LINEAR_COMMENT_LIMIT, limitWaitEntry, linearText,
+  ANSWER_POLL_MS, answerFirst, blockBody, budgetAnswer, budgetStep, conflictStep, conflictTurn, deletedConflictNote, freshConflictMessage, guardMessage, interruptedItem, RESTART_WAIT_MS, restartStep, classify, entryCosts, fillTemplate, findingLines, isReviewCheck, LINEAR_COMMENT_LIMIT, limitWaitEntry, linearText,
   MAX_CONFLICT_TRIES, maxSessionsOf, mergedStep, minutesBetween, newQueueEntry, parseOutcome, parseResult, prReportBody, questionStep, retryAt, reviewDecision,
   reviewQuestionStep, reviewStuckStep, reviewText, roundStep, runnableBatch, servicePlist, sessionArgs, sessionModel, sessionsLine, statusAction,
-  statusLines, stoppedTaskPlan, summaryBody, taskCost, transcriptFile,
+  statusLines, stoppedTaskPlan, summaryBody, taskCost, testConflictStep, transcriptFile,
 } from './lib.mjs';
 import { ciLog } from './ci-log.mjs';
 import {
@@ -233,8 +233,10 @@ async function gh(args, { asBot = false, json = false, cwd = AGENTS_REPO } = {})
 // --- The role guard after every session ---
 
 // The policy comes from the plugin's copy at origin/main, not from the task's branch.
+const guardPolicy = () => path.join(ensureRuntime(), 'policies', 'role-guard.yaml');
+
 function guardViolations(wt, before, role) {
-  return policyViolations(wt, before, role, path.join(ensureRuntime(), 'policies', 'role-guard.yaml'));
+  return policyViolations(wt, before, role, guardPolicy());
 }
 
 // The runner's own git never runs hooks: nothing a session wrote may run with the bot's token.
@@ -532,11 +534,31 @@ async function guardFailed(task, role, violations, conflicts = []) {
 // test-author: the tests of a new task, or its answer when the implementer called a test wrong.
 async function stepTests(task) {
   const wt = ensureWorktree(task);
+  // test-author's conflict step on a copy whose merge of main is no longer open (a copy made again after a restart):
+  // the runner merges main again, and the conflicts, if any, go on by role, so the merge is still one commit (К5).
+  if (task.stage === 'tests-conflict' && !mergeInProgress(wt)) {
+    log(`${task.issue}: the merge of main for test-author's conflicts is no longer open; main is merged again`);
+    const again = await mergeMainAgain(task, wt);
+    if (again.conflicts) return routeConflicts(task, wt, again.conflicts);
+    updateItem(task.issue, { stage: 'publish', message: undefined, testConflictTries: undefined, conflictTries: undefined, freshConflict: undefined, guardRetry: undefined });
+    return publish(readQueue().find((t) => t.issue === task.issue));
+  }
   const before = git(wt, ['rev-parse', 'HEAD']);
   const r = await runSession(task, 'test-author', wt, await budgetFor(task));
   if (await settleSession(task, 'test-author', r)) return;
+  // Checked before the runner settles test-author's conflict files, so that its own resolutions are checked too.
   const violations = guardViolations(wt, before, 'test-author');
+  // A merge of main with conflicts in test files (INV-187): test-author's resolved files are staged, nothing is
+  // committed until every conflict is resolved (К5: one merge commit).
+  // A session that wrote outside its role gets nothing staged: its files stay its own on the next try.
   if (violations.length) return guardFailed(task, 'test-author', violations);
+  // Only test-author's own conflict files are staged; the implementer's stay unmerged for its turn (Какво правим 4),
+  // also a "deleted/changed" one, which has no markers and would otherwise count as "comes back".
+  const merging = mergeInProgress(wt);
+  if (merging) {
+    settleConflicts(wt, conflictOwners(unmergedFiles(wt), guardPolicy())['test-author']);
+    return testConflictsLeft(task, wt, unmergedFiles(wt));
+  }
   const dispute = task.stage === 'tests-fix';
   // Committed here and pushed with the code: a PR never shows the implementer's work half done.
   const changed = await commitAll(wt, dispute ? `${task.issue}: tests, after the implementer's report` : `${task.issue}: tests from the task's criteria`);
@@ -560,9 +582,13 @@ async function stepCode(task) {
   const before = git(wt, ['rev-parse', 'HEAD']);
   const r = await runSession(task, 'implementer', wt, await budgetFor(task));
   if (await settleSession(task, 'implementer', r)) return;
-  // A conflict is resolved by its content: files without markers are staged here, before the check (INV-186 К10).
-  const { unresolved } = mergeInProgress(wt) ? settleConflicts(wt) : { unresolved: [] };
+  // The role check comes before the runner stages this session's resolutions: a conflict file already staged counts as
+  // settled by the runner after an earlier step (INV-187 К5), so the implementer's own ones must still be unmerged here.
   const violations = guardViolations(wt, before, 'implementer');
+  // A conflict is resolved by its content: files without markers are staged here, before the conflict check (INV-186 К10).
+  // A session that wrote outside its role gets nothing staged, so that its files stay its own on the next try.
+  const merging = mergeInProgress(wt);
+  const { unresolved } = !merging ? { unresolved: [] } : violations.length ? openConflicts(wt) : settleConflicts(wt);
   if (violations.length) return guardFailed(task, 'implementer', violations, unresolved);
   if (unresolved.length) return conflictLeft(task, wt, unresolved);
   if (r.status === 'test_wrong') {
@@ -634,6 +660,11 @@ async function conflictLeft(task, wt, files) {
       await publish(readQueue().find((t) => t.issue === task.issue));
       return;
     }
+    // The new merge has conflicts in test files again: test-author resolves them first, then the new implementer
+    // session gets the rest (INV-187 К3).
+    if (conflictTurn(conflictOwners(again.conflicts, guardPolicy())).role === 'test-author') {
+      return routeConflicts({ ...task, freshConflict: true }, wt, again.conflicts);
+    }
     step = conflictStep({ ...ask, files: again.conflicts, sides: conflictSides(wt, again.conflicts) });
   }
   if (step.action === 'ask') {
@@ -650,6 +681,55 @@ async function conflictLeft(task, wt, files) {
   }
   updateItem(task.issue, { conflictTries: tries + 1, message: step.message, resumeNow: true });
   log(`${task.issue}: the merge of main still has conflicts in ${files.join(', ')}; back to the same session (${tries + 1}/${MAX_CONFLICT_TRIES})`);
+}
+
+// The conflicts of a merge of main, by who resolves them (INV-187 Какво правим 2, 4): the files the implementer may
+// not write go to test-author first, with both versions and what main changed; then the implementer gets the rest;
+// with nothing left the runner commits the merge once and pushes. A task with freshConflict set gives the implementer
+// a new session with both versions (INV-186 К2) instead of a fix round.
+async function routeConflicts(task, wt, files) {
+  const turn = conflictTurn(conflictOwners(files, guardPolicy()));
+  if (turn.role === 'test-author') {
+    const step = testConflictStep({ files: turn.files, details: conflictDetails(wt, turn.files), tries: 0, pr: task.pr ?? '' });
+    updateItem(task.issue, {
+      stage: 'tests-conflict', message: step.message, testConflictTries: 1, freshConflict: task.freshConflict || undefined,
+      guardRetry: undefined, conflictTries: undefined, resumeNow: true,
+    });
+    log(`${task.issue}: the merge of main has conflicts in test files (${turn.files.join(', ')}); test-author resolves them first`);
+    return;
+  }
+  updateItem(task.issue, { testConflictTries: undefined, guardRetry: undefined });
+  if (turn.role === 'implementer') {
+    // A "deleted/changed" file has no markers: the implementer gets it in words and chooses (Какво правим 3).
+    const note = deletedConflictNote(conflictDetails(wt, turn.files));
+    if (!task.freshConflict) return fixRound(task, { conflict: turn.files, note });
+    const fresh = freshConflictMessage(conflictSides(wt, turn.files));
+    updateItem(task.issue, {
+      stage: 'fix', message: note ? `${fresh}\n\n${note}` : fresh, freshConflict: true, conflictTries: undefined, resumeNow: true,
+      sessions: { ...(task.sessions ?? {}), implementer: undefined },
+    });
+    log(`${task.issue}: a new implementer session gets both sides of ${turn.files.join(', ')}`);
+    return;
+  }
+  await commitAll(wt, `${task.issue}: merge main`);
+  updateItem(task.issue, { stage: 'publish', message: undefined, conflictTries: undefined, freshConflict: undefined });
+  log(`${task.issue}: every conflict with main is resolved; the merge is committed`);
+  await publish(readQueue().find((t) => t.issue === task.issue));
+}
+
+// test-author's step on a merge of main (INV-187): its conflict files still unresolved go back to it, up to 3 messages
+// in all, then Yoan gets a БЛОК (К6); once they are resolved the conflicts go on as routeConflicts says (К5).
+async function testConflictsLeft(task, wt, unresolved) {
+  const turn = conflictTurn(conflictOwners(unresolved, guardPolicy()));
+  if (turn.role !== 'test-author') return routeConflicts(task, wt, unresolved);
+  const tries = task.testConflictTries ?? 0;
+  const step = testConflictStep({ files: turn.files, details: conflictDetails(wt, turn.files), tries, pr: task.pr ?? '', mention: await yoanMention() });
+  if (step.action === 'ask') {
+    await askYoan(task, { kind: 'conflict', role: 'test-author', body: step.body, details: `conflict with main in ${turn.files.join(', ')}` });
+    return;
+  }
+  updateItem(task.issue, { testConflictTries: tries + 1, message: step.message, resumeNow: true, guardRetry: undefined });
+  log(`${task.issue}: the merge of main still has conflicts in test files (${turn.files.join(', ')}); back to test-author (${tries + 1}/${MAX_CONFLICT_TRIES})`);
 }
 
 // The merge of main started over from the branch's last commit: the conflict work of the session that did not
@@ -873,7 +953,7 @@ async function rerunReview(task, check) {
   return true;
 }
 
-async function fixRound(task, { review = null, failed = [], conflict = null, checks = null, cwd = AGENTS_REPO }) {
+async function fixRound(task, { review = null, failed = [], conflict = null, checks = null, cwd = AGENTS_REPO, note = '' }) {
   const round = (task.round ?? 0) + 1;
   // The failed lines of the red checks' CI log (INV-101); a log gh cannot give does not stop the round.
   const failedLog = failed.length ? await ciLog({ checks, gh: (args) => gh(args, { cwd }) }) : '';
@@ -889,7 +969,9 @@ async function fixRound(task, { review = null, failed = [], conflict = null, che
     log(`${task.issue}: the review's notes could not be numbered, the round goes on without them: ${error.message.split('\n')[0]}`);
     return [];
   }) : [];
-  const message = notes.length ? `${step.message}\n\n${notesBlock(notes)}` : step.message;
+  // A "deleted/changed" conflict in the implementer's files, in words (INV-187 Какво правим 3).
+  const withNote = note ? `${step.message}\n\n${note}` : step.message;
+  const message = notes.length ? `${withNote}\n\n${notesBlock(notes)}` : withNote;
   updateItem(task.issue, {
     stage: 'fix', round, message, reviewReruns: undefined, waitUntil: undefined, limitWaits: undefined,
     notes: notes.length ? notes : undefined, noteReports: undefined,
@@ -991,7 +1073,7 @@ async function processReview(task) {
     case 'merge-main': {
       const merged = await mergeMain(task);
       if (merged.merged) log(`${task.issue}: merged main into the PR itself; the reviewer looks again`);
-      else await fixRound(task, { conflict: merged.conflicts });
+      else await routeConflicts(task, ensureWorktree(task), merged.conflicts);
       return undefined;
     }
     case 'rerun':
@@ -1286,7 +1368,7 @@ async function takeReady(readyIssues) {
       plan = stoppedTaskPlan({ stopped: last.task, copyExists: fs.existsSync(copyPath(last.task)), prState });
     }
     if (plan === 'resume') {
-      writeQueue([...readQueue(), { ...last.task, role: task.role, ...(['tests', 'tests-fix', 'code', 'fix'].includes(last.task.stage) ? { message: last.task.message ?? CONTINUE } : {}) }]);
+      writeQueue([...readQueue(), { ...last.task, role: task.role, ...(['tests', 'tests-fix', 'tests-conflict', 'code', 'fix'].includes(last.task.stage) ? { message: last.task.message ?? CONTINUE } : {}) }]);
       await setState(task.issue, last.task.stage === 'review' ? 'In Review' : 'In Progress');
       log(`linear: ${task.issue} goes on at ${last.task.stage}`);
       continue;
@@ -1337,7 +1419,7 @@ async function takeAnswers() {
 
 // Where a task goes on after Yoan's answer, by what it waited for; null when he stops it or takes it over.
 function resumeAfterAnswer(last, answer) {
-  const task = { ...last.task, guardRetry: undefined, conflictTries: undefined, freshConflict: undefined };
+  const task = { ...last.task, guardRetry: undefined, conflictTries: undefined, freshConflict: undefined, testConflictTries: undefined };
   const said = `Yoan answered in Linear:\n\n${answer}`;
   if (/^(поемам|спри)[\s.!]*$/iu.test(answer.trim())) return null;
   switch (last.kind) {
@@ -1592,7 +1674,7 @@ function nap(ms) {
 async function runStep(task) {
   const unlock = lock(task.issue);
   try {
-    if (task.stage === 'tests' || task.stage === 'tests-fix') await stepTests(task);
+    if (['tests', 'tests-fix', 'tests-conflict'].includes(task.stage)) await stepTests(task);
     else if (task.stage === 'publish') await publish(task);
     else await stepCode(task);
     updateItem(task.issue, { startFailures: undefined });
