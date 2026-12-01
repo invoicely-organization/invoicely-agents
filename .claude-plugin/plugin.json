@@ -1,6 +1,6 @@
 {
   "name": "invoicely-agents",
   "version": "0.1.0",
-  "description": "The agents (test-author, implementer, reviewer), hooks and domain skills that build Invoicely.",
+  "description": "The agents (test-author, implementer, design-reviewer, reviewer), hooks and domain skills that build Invoicely.",
   "author": { "name": "Future X" }
 }

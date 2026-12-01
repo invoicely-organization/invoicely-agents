@@ -76,6 +76,12 @@ export function findingComment(found) {
   ].join('\n\n');
 }
 
+// The verdict a reviewer wrote on its line "Verdict: PASS | FAIL | QUESTION", or null without one. The one reader of
+// that line: the review job and the runner's design check both use it.
+export function verdictOf(text) {
+  return /^\s*\**Verdict:?\**\s*:?\s*(PASS|FAIL|QUESTION)\b/im.exec(text ?? '')?.[1]?.toUpperCase() ?? null;
+}
+
 // The level of a finding line, or null when the line is not a finding.
 export const findingLevel = (line) => parseFinding(line)?.level ?? null;
 

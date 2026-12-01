@@ -700,7 +700,8 @@ export function statusLines(sessions, now = new Date()) {
   });
 }
 
-// The model for the implementer's hard fix rounds (К7); test-author and the reviewer stay on the agent file's model.
+// The model for the implementer's hard fix rounds (К7); test-author, the design-reviewer and the reviewer stay on the
+// agent file's model.
 export const FABLE_MODEL = 'claude-fable-5-2';
 export const FABLE_FROM_ROUND = 4;
 
