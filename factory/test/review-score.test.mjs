@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { REVIEW_SCORE, countFindings, findingLevel, reviewScore, scoredVerdict, scoreText } from '../review-score.mjs';
-import { findingLines, reviewDecision, reviewMarker } from '../lib.mjs';
+import { REVIEW_SCORE, countFindings, findingLevel, parseFinding, reviewScore, scoredVerdict, scoreText } from '../review-score.mjs';
+import { findingLines, nitsWereSentBack, reviewDecision, reviewMarker } from '../lib.mjs';
 import { reviewWarnings } from '../review-threads.mjs';
 import { inlineComments, reviewBody } from '../../scripts/review-pr.mjs';
 
@@ -97,34 +97,58 @@ test('findings of every level become inline comments and lines of the summary; t
   assert.equal(reviewWarnings(REVIEW).length, 3); // nit-now and the two nits
 });
 
-// --- the runner: nits alone send a PR back once ---
+// --- nits alone send a PR back once; the review job decides it, so its check and the merge agree ---
 const NOW = Date.parse('2026-12-01T12:00:00Z');
-const view = { state: 'OPEN', headRefOid: 'h1', mergeable: 'MERGEABLE' };
-const checks = [{ name: 'types, lint and tests', bucket: 'pass' }, { name: 'review / review', bucket: 'fail', link: 'https://github.com/o/r/actions/runs/1/job/2' }];
-const reviewOf = (text, said = 'PASS') => {
-  const s = scoredVerdict({ reviewerVerdict: said, text });
-  return { user: { login: 'github-actions[bot]' }, body: reviewBody({ verdict: s.verdict, text, costUsd: 0.2, sha: 'h1', score: s.score, counts: s.counts }) };
+const view = { state: 'OPEN', headRefOid: 'h2', mergeable: 'MERGEABLE' };
+const checksWith = (review) => [{ name: 'types, lint and tests', bucket: 'pass' }, { name: 'review / review', bucket: review, link: 'https://github.com/o/r/actions/runs/1/job/2' }];
+const reviewOf = (text, { said = 'PASS', sha = 'h2', earlier = [], login = 'github-actions[bot]' } = {}) => {
+  const s = scoredVerdict({ reviewerVerdict: said, text, nitsSentBack: nitsWereSentBack(earlier, sha) });
+  return { user: { login }, body: reviewBody({ verdict: s.verdict, text, costUsd: 0.2, sha, score: s.score, counts: s.counts, nitsAccepted: s.nitsAccepted }) };
 };
-const task = { pushedSha: 'h1', reviewSince: new Date(NOW - 5 * 60000).toISOString() };
-const decide = (over) => reviewDecision({ task, view, checks, reviews: [], now: NOW, ...over });
+const task = { pushedSha: 'h2', reviewSince: new Date(NOW - 5 * 60000).toISOString() };
+const decide = (reviews, review = 'fail') => reviewDecision({ task, view, checks: checksWith(review), reviews, now: NOW });
 const FOUR_NITS = 'Verdict: PASS\n\nFindings\n' + '- nit a.ts:1 - x\n'.repeat(4);
 
-test('a review with nits only goes back for a fix once, marked nitsOnly', () => {
-  const d = decide({ reviews: [reviewOf(FOUR_NITS)] });
-  assert.equal(d.action, 'fix');
-  assert.equal(d.nitsOnly, true);
+test('a first review with nits only fails and the runner sends the PR back', () => {
+  const first = reviewOf(FOUR_NITS);
+  assert.equal(reviewMarker(first.body).verdict, 'FAIL');
+  assert.equal(decide([first]).action, 'fix');
 });
 
-test('a second review with nits only is accepted: the PR merges with them written in it', () => {
-  const d = decide({ task: { ...task, nitRounds: 1 }, reviews: [reviewOf(FOUR_NITS)] });
+test('the next review with nits only passes with them, says so in its head line, and the runner merges', () => {
+  const first = reviewOf(FOUR_NITS, { sha: 'h1' });
+  const second = reviewOf(FOUR_NITS, { earlier: [first] });
+  assert.deepEqual({ verdict: reviewMarker(second.body).verdict, score: reviewMarker(second.body).score }, { verdict: 'PASS', score: 0.8 });
+  assert.match(second.body.split('\n')[0], /Ревю: PASS · оценка 0,80 \(дребните бележки са приети след един кръг поправки\)/);
+  const d = decide([first, second], 'pass');
   assert.equal(d.action, 'merge');
-  assert.equal(d.sha, 'h1');
+  assert.equal(d.sha, 'h2');
+});
+
+test('what counts as "sent back for nits": the job\'s own earlier review of another commit, failed without a critical', () => {
+  const nits = reviewOf(FOUR_NITS, { sha: 'h1' });
+  assert.equal(nitsWereSentBack([nits], 'h2'), true);
+  assert.equal(nitsWereSentBack([nits], 'h1'), false); // a rerun of the same commit is not a second round
+  assert.equal(nitsWereSentBack([reviewOf(FOUR_NITS, { sha: 'h1', login: 'someone' })], 'h2'), false);
+  assert.equal(nitsWereSentBack([reviewOf('Findings\n- critical a.ts:1 - x', { sha: 'h1' })], 'h2'), false);
+  assert.equal(nitsWereSentBack([reviewOf('Findings\nnone', { sha: 'h1' })], 'h2'), false); // a PASS
+  // a review written before the score existed has no counts: it is not read as "nits only"
+  assert.equal(nitsWereSentBack([{ user: { login: 'github-actions[bot]' }, body: '<!-- invoicely-review verdict=FAIL sha=h1 cost=0.1 -->' }], 'h2'), false);
 });
 
 test('a critical finding always goes back, however many rounds of nits there were', () => {
-  const d = decide({ task: { ...task, nitRounds: 3 }, reviews: [reviewOf('Verdict: FAIL\n\nFindings\n- critical a.ts:1 - грешна клетка')] });
-  assert.equal(d.action, 'fix');
-  assert.equal(d.nitsOnly, false);
+  const first = reviewOf(FOUR_NITS, { sha: 'h1' });
+  const second = reviewOf('Verdict: PASS\n\nFindings\n- critical a.ts:1 - грешна клетка\n- nit a.ts:2 - y', { earlier: [first] });
+  assert.equal(reviewMarker(second.body).verdict, 'FAIL');
+  assert.equal(decide([first, second]).action, 'fix');
+});
+
+test('a finding line is taken apart in one place: word, level, file, line and text', () => {
+  assert.deepEqual(parseFinding('- nit-now apps/web/src/x.tsx:9 – липсва фокус. Fix: добави ring.'), { word: 'nit-now', level: 'nitNow', path: 'apps/web/src/x.tsx', line: 9, text: 'липсва фокус. Fix: добави ring.' });
+  assert.deepEqual(parseFinding('- warning общо за PR-а'), { word: 'warning', level: 'nit', path: null, line: null, text: 'общо за PR-а' });
+  assert.equal(parseFinding('- nitpick a.ts:1 - x'), null);
+  // "nit-now" as an inline comment is not cut to "nit" with "-now ..." left as the file
+  assert.deepEqual(inlineComments('- nit-now a.ts:4 - x', new Map([['a.ts', new Set([4])]])), [{ path: 'a.ts', line: 4, side: 'RIGHT', body: '**nit-now**: x' }]);
 });
 
 // --- the reviewer's instructions ---
@@ -143,8 +167,4 @@ test('the reviewer never blocks for the list of files, the text of a description
   for (const part of [/which files the diff touches/, /the text of the PR description or of a summary/, /the name of a test/, /\.gitleaksignore/]) assert.match(rule, part);
   assert.match(text, /At most 12 findings/);
   assert.match(text, /Do not write a finding again in new words/);
-});
-
-test('no task is made from the nits left at PASS unless config.json asks for it', () => {
-  assert.match(read('factory/factory.mjs'), /config\.debtTasks === true \? await createDebtIssue/);
 });

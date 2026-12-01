@@ -309,6 +309,15 @@ export function reviewOfHead(reviews, headSha, author = 'github-actions[bot]') {
   return ofHead.at(-1) ?? null;
 }
 
+// Whether an earlier review of this PR (of another commit than the head) already failed for nits only: then the nits
+// of the next review are accepted (review-score.mjs). Only reviews by the job's own account count.
+export function nitsWereSentBack(reviews, headSha, author = 'github-actions[bot]') {
+  return (reviews ?? [])
+    .filter((r) => r.user?.login === author)
+    .map((r) => reviewMarker(r.body))
+    .some((m) => m && m.sha !== headSha && m.verdict === 'FAIL' && m.score !== undefined && m.critical === 0);
+}
+
 // The review's text for the implementer and for Linear: the body without the marker and the cost line.
 export function reviewText(body) {
   return (body ?? '').replace(/<!--[\s\S]*?-->/g, '').replace(/\n<sub>[^\n]*<\/sub>\s*$/, '').trim();
@@ -545,12 +554,9 @@ export function reviewDecision({ task, view, checks, reviews, now = Date.now(), 
   if (verdict === 'ERROR') return rerunOnce('ревюто не завърши');
   const text = reviewText(review.body);
   if (verdict === 'QUESTION') return { action: 'question', text, reviewEntry: review };
-  // Nits alone send a PR back once: a second review whose only findings are nits is accepted with them (they stay
-  // written in the PR). A critical finding always goes back.
-  const nitsOnly = verdict === 'FAIL' && review.marker.critical === 0;
-  if (verdict !== 'PASS' && !(nitsOnly && (task.nitRounds ?? 0) >= 1)) {
-    return { action: 'fix', review: text, failed: failedChecks(checks), reviewEntry: review, nitsOnly };
-  }
+  // The review job decides alone, so its check and the merge always agree: nits alone fail a review once, and the
+  // job passes the next one with the nits left (review-pr.mjs, nitsWereSentBack).
+  if (verdict !== 'PASS') return { action: 'fix', review: text, failed: failedChecks(checks), reviewEntry: review };
   const ci = checksVerdict(checks, { emptyIs: 'pass' });
   if (ci === 'pending') return late ? { action: 'ask', why: 'CI не свърши', reviewEntry: review } : { action: 'wait', reviewEntry: review };
   if (ci === 'fail') return { action: 'fix', failed: failedChecks(checks), reviewEntry: review };

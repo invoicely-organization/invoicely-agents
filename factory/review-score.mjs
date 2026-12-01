@@ -18,15 +18,29 @@ const LEVEL = Object.freeze({
   nit: 'nit', warning: 'nit',
   suggestion: 'suggestion', info: 'suggestion',
 });
-export const SEVERITY_WORDS = 'critical|blocking|nit-now|nit|warning|suggestion|info';
-// "- critical path/file.ts:12 - ..." (the longer word first, so "nit-now" is not read as "nit").
-const FINDING = new RegExp(`^\\s*-\\s+(${SEVERITY_WORDS})(?![\\w-])`, 'i');
+// "- critical path/file.ts:12 - ..." (the longer word first, so "nit-now" is not read as "nit"). The one pattern of a
+// finding line: the job, the runner and the summary all read findings through parseFinding.
+const FINDING = /^\s*-\s+(critical|blocking|nit-now|nit|warning|suggestion|info)(?![\w-])\s*(.*)$/i;
+const WHERE = /^([^\s:]+):(\d+)\s+[-–]\s+(.+)$/;
 
-// The level of a finding line: 'critical', 'nitNow', 'nit', 'suggestion', or null when the line is not a finding.
-export function findingLevel(line) {
-  const word = FINDING.exec(line ?? '')?.[1]?.toLowerCase();
-  return word ? LEVEL[word] : null;
+// A finding line taken apart, or null when the line is not a finding: the word as written, its level by today's names
+// ('critical', 'nitNow', 'nit', 'suggestion'), the file and line it points at (null without them) and its text.
+export function parseFinding(line) {
+  const match = FINDING.exec(line ?? '');
+  if (!match) return null;
+  const rest = match[2].trim();
+  const where = WHERE.exec(rest);
+  return {
+    word: match[1].toLowerCase(),
+    level: LEVEL[match[1].toLowerCase()],
+    path: where ? where[1] : null,
+    line: where ? Number(where[2]) : null,
+    text: where ? where[3].trim() : rest,
+  };
 }
+
+// The level of a finding line, or null when the line is not a finding.
+export const findingLevel = (line) => parseFinding(line)?.level ?? null;
 
 // How many findings of each level the review's text has.
 export function countFindings(text) {
@@ -46,8 +60,9 @@ export function reviewScore(counts, weights = REVIEW_SCORE) {
 }
 
 // The verdict the job writes: the reviewer's QUESTION stays when nothing is critical; otherwise PASS needs no critical
-// finding and a score at or over the threshold.
-export function scoredVerdict({ reviewerVerdict, text, weights = REVIEW_SCORE }) {
+// finding and a score at or over the threshold. Nits alone send a PR back once: with nitsSentBack (an earlier review
+// of this PR already failed for nits only) the nits left are accepted and stay written in the PR.
+export function scoredVerdict({ reviewerVerdict, text, weights = REVIEW_SCORE, nitsSentBack = false }) {
   const counts = countFindings(text);
   // A wrong PASS is merged into main, so two cases count as one critical finding even when no finding line says so:
   // a criterion marked "не", and a reviewer that wrote FAIL without a single finding the job could read.
@@ -55,8 +70,8 @@ export function scoredVerdict({ reviewerVerdict, text, weights = REVIEW_SCORE })
   if (counts.critical === 0 && (unmetCriteria(text) > 0 || (reviewerVerdict === 'FAIL' && found === 0))) counts.critical = 1;
   const score = reviewScore(counts, weights);
   if (reviewerVerdict === 'QUESTION' && counts.critical === 0) return { verdict: 'QUESTION', score, counts };
-  const pass = counts.critical === 0 && score >= weights.threshold;
-  return { verdict: pass ? 'PASS' : 'FAIL', score, counts };
+  const pass = counts.critical === 0 && (score >= weights.threshold || nitsSentBack);
+  return { verdict: pass ? 'PASS' : 'FAIL', score, counts, nitsAccepted: pass && score < weights.threshold };
 }
 
 // The criteria the reviewer marked "не": "К3. <criterion> - не - <where>".

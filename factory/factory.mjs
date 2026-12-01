@@ -1114,10 +1114,7 @@ async function processReview(task) {
         log(step.line);
         return undefined;
       }
-      const out = await fixRound(task, { review: d.review ?? null, failed, checks, cwd });
-      // A review with nits only sends the PR back once (reviewDecision reads nitRounds).
-      if (d.nitsOnly) updateItem(task.issue, { nitRounds: (task.nitRounds ?? 0) + 1 });
-      return out;
+      return fixRound(task, { review: d.review ?? null, failed, checks, cwd });
     }
     case 'merge':
       // The agents' whole report goes to the PR first (К10).

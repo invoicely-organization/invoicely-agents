@@ -11,8 +11,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isLimitText } from '../factory/lib.mjs';
-import { SEVERITY_WORDS, scoredVerdict, scoreText } from '../factory/review-score.mjs';
+import { isLimitText, nitsWereSentBack } from '../factory/lib.mjs';
+import { parseFinding, scoredVerdict, scoreText } from '../factory/review-score.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MAX_DIFF = 200 * 1024;
@@ -57,10 +57,9 @@ export function commentableLines(diff) {
 export function inlineComments(text, lines) {
   const comments = [];
   for (const raw of (text ?? '').split('\n')) {
-    const match = new RegExp(`^\\s*-\\s+(${SEVERITY_WORDS})\\s+([^\\s:]+):(\\d+)\\s+[-–]\\s+(.+)$`, 'i').exec(raw);
-    if (!match) continue;
-    const [, severity, file, number, rest] = match;
-    if (lines.get(file)?.has(Number(number))) comments.push({ path: file, line: Number(number), side: 'RIGHT', body: `**${severity}**: ${rest.trim()}` });
+    const found = parseFinding(raw);
+    if (!found?.path) continue;
+    if (lines.get(found.path)?.has(found.line)) comments.push({ path: found.path, line: found.line, side: 'RIGHT', body: `**${found.word}**: ${found.text}` });
   }
   return comments;
 }
@@ -101,11 +100,13 @@ const HEADS = {
 
 // The reviewer's text may quote the PR, so it never carries an HTML comment: only the job's own marker, last, does.
 // With a score (a review that finished), the head line carries it and the marker carries the counts the runner reads.
-export function reviewBody({ verdict, text, costUsd, sha, score = null, counts = null }) {
+export function reviewBody({ verdict, text, costUsd, sha, score = null, counts = null, nitsAccepted = false }) {
   const head = HEADS[verdict] ?? HEADS.ERROR;
+  // Nits alone send a PR back once; the second time they are accepted and the head line says so.
+  const accepted = nitsAccepted ? ' (дребните бележки са приети след един кръг поправки)' : '';
   const scored = score === null ? '' : ` score=${score.toFixed(2)} critical=${counts?.critical ?? 0} nitnow=${counts?.nitNow ?? 0} nit=${counts?.nit ?? 0} suggestion=${counts?.suggestion ?? 0}`;
   return [
-    score === null ? head : `${head} · оценка ${scoreText(score)}`, '',
+    score === null ? head : `${head} · оценка ${scoreText(score)}${accepted}`, '',
     (text ?? '').replace(/<!--|-->/g, '').slice(0, 60000), '',
     `<sub>Цена на прегледа: $${costUsd.toFixed(2)} по API цена (дял от лимита на Max).</sub>`,
     `<!-- invoicely-review verdict=${verdict} sha=${sha} cost=${costUsd.toFixed(4)}${scored} -->`,
@@ -164,10 +165,18 @@ function main([pr, baseSha, headArg]) {
   // The reviewer names the findings; the verdict and the score follow from them (factory/review-score.mjs).
   const said = verdictOfRun({ isError: Boolean(result.is_error), text });
   const finished = ['PASS', 'FAIL', 'QUESTION'].includes(said);
-  const scored = finished ? scoredVerdict({ reviewerVerdict: said, text }) : null;
+  // Nits alone send a PR back once: an earlier review of this PR that failed for nits only lets this one pass with them.
+  let earlier = [];
+  try {
+    earlier = sh('gh', ['api', '--paginate', `repos/${repo}/pulls/${pr}/reviews?per_page=100`, '--jq', '.[] | {user: {login: .user.login}, body}'])
+      .split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  } catch {
+    earlier = [];
+  }
+  const scored = finished ? scoredVerdict({ reviewerVerdict: said, text, nitsSentBack: nitsWereSentBack(earlier, head) }) : null;
   const verdict = scored?.verdict ?? said;
   const costUsd = Number(result.total_cost_usd ?? 0);
-  const body = reviewBody({ verdict, text: finished ? text : text.slice(0, 2000), costUsd, sha: head, score: scored?.score ?? null, counts: scored?.counts ?? null });
+  const body = reviewBody({ verdict, text: finished ? text : text.slice(0, 2000), costUsd, sha: head, score: scored?.score ?? null, counts: scored?.counts ?? null, nitsAccepted: scored?.nitsAccepted ?? false });
   const all = ['FAIL', 'QUESTION', 'PASS'].includes(verdict) ? inlineComments(text, commentableLines(diff)) : [];
   const { replies, comments } = threadReplies(all, threads);
   const post = (withComments) => {

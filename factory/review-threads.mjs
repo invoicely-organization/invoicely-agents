@@ -1,4 +1,4 @@
-import { SEVERITY_WORDS, findingLevel, scoreText } from './review-score.mjs';
+import { parseFinding, scoreText } from './review-score.mjs';
 // The review's notes in GitHub (INV-102): every note of the reviewer gets the implementer's answer as the bot's reply in
 // its thread, a fixed one is resolved, a wrong fix is reopened, and at PASS the rest is closed, the warnings become a
 // Linear task and the bot's last comment on the PR is the summary. Pure functions, apart from readThreads and
@@ -43,25 +43,13 @@ export async function readThreads({ graphql, owner, repo, number, log = () => {}
   }
 }
 
-// A finding line of the review's text: "- critical path/to/file.ts:12 - ...".
-const FINDING = new RegExp(`^\\s*-\\s+(${SEVERITY_WORDS})(?![\\w-])\\s*(.*)$`, 'i');
-const WHERE = /^([^\s:]+):(\d+)\s+[-–]\s+(.+)$/;
-
+// The findings of the review's text ("- critical path/to/file.ts:12 - ..."), each with its level by today's names.
 function findings(reviewText) {
   const out = [];
   for (const raw of String(reviewText ?? '').split('\n')) {
-    const match = FINDING.exec(raw);
-    if (!match) continue;
-    const [, severity, rest] = match;
-    const where = WHERE.exec(rest.trim());
-    out.push({
-      // The level by today's names (critical, nitNow, nit, suggestion); an old word maps to its new level.
-      severity: findingLevel(raw),
-      path: where ? where[1] : null,
-      line: where ? Number(where[2]) : null,
-      text: where ? where[3].trim() : rest.trim(),
-      raw: raw.trim().replace(/^-\s+/, ''),
-    });
+    const found = parseFinding(raw);
+    if (!found) continue;
+    out.push({ severity: found.level, path: found.path, line: found.line, text: found.text, raw: raw.trim().replace(/^-\s+/, '') });
   }
   return out;
 }
