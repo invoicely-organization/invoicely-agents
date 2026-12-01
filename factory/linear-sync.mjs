@@ -60,6 +60,20 @@ export function planFromReady(readyIssues, known) {
   return { add, wait };
 }
 
+// Every node of a Linear connection, page by page (INV-186 К7): fetchPage(after) gives { nodes, pageInfo }, the first
+// call with after = null, each next one with the endCursor of the page before. A missing page (no Linear) ends it.
+export async function allPages(fetchPage) {
+  const nodes = [];
+  let after = null;
+  for (;;) {
+    const page = await fetchPage(after);
+    if (!page) return nodes;
+    nodes.push(...(page.nodes ?? []));
+    if (!page.pageInfo?.hasNextPage || !page.pageInfo.endCursor) return nodes;
+    after = page.pageInfo.endCursor;
+  }
+}
+
 // Yoan's answer after the runner's question: his comments newer than the question. "Въпрос" starts an agent's
 // question (INV-95), which the runner posts as Yoan when the app has no credentials.
 export function answerAfter(comments, yoanId, since) {

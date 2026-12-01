@@ -17,6 +17,40 @@ export function unmergedFiles(wt) {
   return [...new Set(git(wt, ['diff', '--name-only', '--diff-filter=U']).split('\n').filter(Boolean))];
 }
 
+// A conflict is resolved by its content (INV-186): a file still holds one while a line starts with a conflict marker.
+export function hasConflictMarkers(text) {
+  return /^(<<<<<<<|=======|>>>>>>>)/m.test(String(text ?? ''));
+}
+
+// The agent may not run git add, so a file it resolved stays "unmerged" in the index: the runner stages every unmerged
+// file without markers itself (a file deleted in the copy is staged as deleted) and lists those that still have them.
+export function settleConflicts(wt) {
+  const resolved = [];
+  const unresolved = [];
+  for (const file of unmergedFiles(wt)) {
+    const full = path.join(wt, file);
+    if (fs.existsSync(full) && hasConflictMarkers(fs.readFileSync(full, 'utf8'))) {
+      unresolved.push(file);
+      continue;
+    }
+    git(wt, ['add', '-A', '--', file]);
+    resolved.push(file);
+  }
+  return { resolved, unresolved };
+}
+
+// Both versions of each file in conflict: as on the branch (stage 2) and as in main (stage 3); '' when a side has none.
+export function conflictSides(wt, files) {
+  const show = (stage, file) => {
+    try {
+      return execFileSync('git', ['show', `:${stage}:${file}`], { cwd: wt, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 }).toString();
+    } catch {
+      return '';
+    }
+  };
+  return files.map((file) => ({ file, branch: show(2, file), main: show(3, file) }));
+}
+
 // The files a session changed: against the commit it started from, plus new files. While the runner's merge of main
 // is open (a conflict the implementer resolves), a file main changed and that is now exactly as in main came from
 // main; any other change, a deleted test included, is the session's.
