@@ -7,10 +7,10 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   DESIGN_OPEN_HEADING, DESIGN_ROLE, DESIGN_TOOLS, MAX_DESIGN_ROUNDS, designCheckStep, designFixMessage, designRecheckMessage, designResult, designScreens,
-  designSection, designStep, withDesignSection,
+  designSection, designStep, webFiles, withDesignSection,
 } from '../design-check.mjs';
 import { fillTemplate, sessionArgs, sessionModel } from '../lib.mjs';
-import { parseFinding, findingParts } from '../review-score.mjs';
+import { parseFinding, findingParts, verdictOf } from '../review-score.mjs';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const read = (file) => fs.readFileSync(path.join(ROOT, file), 'utf8');
@@ -40,6 +40,12 @@ test('the check runs only for a frontend task whose web files changed, and only 
   assert.equal(skipped.action, 'publish');
   assert.match(skipped.log, /INDEX\.md is missing; the design check is skipped/);
   assert.equal(designCheckStep({ role: 'backend', files: web, hasPrototype: false }).log, undefined);
+  // A design round is always checked again, also when the implementer left the code and named a criterion instead.
+  assert.deepEqual(designCheckStep({ role: 'frontend', files: [], hasPrototype: true, afterDesignRound: true }), { action: 'check' });
+  assert.deepEqual(designCheckStep({ role: 'frontend', files: ['e2e/company.test.mjs'], hasPrototype: true, afterDesignRound: true }), { action: 'check' });
+  assert.equal(designCheckStep({ role: 'frontend', files: [], hasPrototype: false, afterDesignRound: true }).action, 'publish');
+  assert.equal(designCheckStep({ role: 'backend', files: [], hasPrototype: true, afterDesignRound: true }).action, 'publish');
+  assert.deepEqual(webFiles([...web, 'apps/api/src/main.ts']), ['apps/web/src/screens/company-new/texts.ts']);
 });
 
 test('the answer is read with the review\'s parser and score', () => {
@@ -67,6 +73,10 @@ test('a text that is no answer gives null; a FAIL without a readable finding sti
   assert.equal(designResult('Verdict: FAIL\n\nнещо не е наред').verdict, 'FAIL');
   // The reviewer's word PASS does not pass a critical finding.
   assert.equal(designResult(FAIL.replace('Verdict: FAIL', 'Verdict: PASS')).verdict, 'FAIL');
+  // The verdict line is read by the review's own verdictOf; a QUESTION, which the check does not have, never stops it.
+  assert.equal(verdictOf('**verdict:** fail'), 'FAIL');
+  assert.equal(designResult('verdict: fail').verdict, 'FAIL');
+  assert.equal(designResult('Verdict: QUESTION\n\nFindings\nnone').verdict, 'PASS');
 });
 
 test('nits alone send the work back once, as in the review', () => {
@@ -194,7 +204,9 @@ test('the reviewer in CI is told about the line and the open findings in the PR 
 test('the runner runs the step between the implementer and the push, and the role is named where roles are listed', () => {
   const factory = read('factory/factory.mjs');
   assert.match(factory, /task\.stage === 'design'\) await stepDesign\(task\)/);
-  assert.match(factory, /runSession\(task, DESIGN_ROLE, wt, DESIGN_BUDGET_USD, \{ tools: \[\.\.\.DESIGN_TOOLS\]/);
+  assert.match(factory, /runSession\(task, DESIGN_ROLE, wt, DESIGN_BUDGET_USD, \{ tools: \[\.\.\.DESIGN_TOOLS\], savedDocuments: true, neverAsk: true/);
+  assert.match(factory, /gate\.action === 'ask' && opts\.neverAsk\) return \{ status: 'unstartable'/, 'a design session that cannot start does not ask Yoan');
+  assert.match(factory, /afterDesignRound: designRound/, 'a design round is always checked again');
   const step = factory.slice(factory.indexOf('async function stepDesign'), factory.indexOf('// A conflict with main the implementer\'s session left'));
   assert.ok(!step.includes('askYoan'), 'the design step never asks Yoan');
   assert.match(step, /role: DESIGN_ROLE, status: 'design'/, 'the verdict is in the ledger');

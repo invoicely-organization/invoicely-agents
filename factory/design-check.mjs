@@ -5,7 +5,7 @@
 // implementer in "design rounds", which are not the review's fix rounds; what stays open after them is written into
 // the PR description for the reviewer in CI and for Yoan. Nothing here waits for Yoan.
 import path from 'node:path';
-import { findingLevel, scoredVerdict, scoreText } from './review-score.mjs';
+import { findingLevel, scoredVerdict, scoreText, verdictOf } from './review-score.mjs';
 
 export const DESIGN_ROLE = 'design-reviewer';
 // The session only reads: the task's copy and the knowledge folder.
@@ -18,12 +18,19 @@ export const MAX_DESIGN_ROUNDS = 2;
 const WEB = 'apps/web/';
 export const PROTOTYPE_INDEX = path.join('prototype', 'screens', 'INDEX.md');
 
-// Whether the check runs after an implementer's step: only for a task with the label frontend, only when files of the
-// web app changed since the last check (`files`), and only when the prototype's pictures are there to compare with.
-// `log` is the one line the runner writes when the check is skipped for a missing folder.
-export function designCheckStep({ role, files = [], hasPrototype }) {
-  if (role !== 'frontend' || !files.some((file) => file.startsWith(WEB))) return { action: 'publish' };
-  if (!hasPrototype) return { action: 'publish', log: `the knowledge folder or its ${PROTOTYPE_INDEX} is missing; the design check is skipped` };
+// The files of the web app among `files`.
+export const webFiles = (files) => (files ?? []).filter((file) => file.startsWith(WEB));
+// The one line the runner writes when the check is skipped because there is nothing to compare with.
+export const PROTOTYPE_MISSING = `the knowledge folder or its ${PROTOTYPE_INDEX} is missing; the design check is skipped`;
+
+// Whether the check runs after an implementer's step: only for a task with the label frontend, only when the
+// prototype's pictures are there to compare with, and only when there is something new to look at: files of the web
+// app changed since the last check (`files`), or the step was a design round (`afterDesignRound`). A design round is
+// always checked again, also when it changed no file: the implementer may have left the code and named a criterion
+// of the task, and only the design-reviewer can drop its own finding for that.
+export function designCheckStep({ role, files = [], hasPrototype, afterDesignRound = false }) {
+  if (role !== 'frontend' || !(afterDesignRound || webFiles(files).length)) return { action: 'publish' };
+  if (!hasPrototype) return { action: 'publish', log: PROTOTYPE_MISSING };
   return { action: 'check' };
 }
 
@@ -39,10 +46,11 @@ export function designScreens(text) {
 // rounds the task already had; as in the review, nits alone send the work back once.
 export function designResult(text, { rounds = 0 } = {}) {
   const body = String(text ?? '');
-  const said = /^\s*\**Verdict:?\**\s*:?\s*(PASS|FAIL)\b/m.exec(body)?.[1] ?? null;
+  const said = verdictOf(body);
   const findings = body.split('\n').map((line) => line.trim()).filter((line) => findingLevel(line) !== null);
   if (!said && !findings.length) return null;
-  const { verdict, score, counts } = scoredVerdict({ reviewerVerdict: said ?? 'FAIL', text: body, nitsSentBack: rounds > 0 });
+  // The check has no QUESTION: nobody answers here, so such an answer is judged by its findings alone.
+  const { verdict, score, counts } = scoredVerdict({ reviewerVerdict: said === 'FAIL' ? 'FAIL' : 'PASS', text: body, nitsSentBack: rounds > 0 });
   return { verdict, score, counts, findings, screens: designScreens(body) };
 }
 

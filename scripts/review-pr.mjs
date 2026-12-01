@@ -12,14 +12,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isLimitText, nitsWereSentBack } from '../factory/lib.mjs';
-import { dimensionTable, findingComment, parseFinding, scoredVerdict, scoreText } from '../factory/review-score.mjs';
+import { dimensionTable, findingComment, parseFinding, scoredVerdict, scoreText, verdictOf } from '../factory/review-score.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MAX_DIFF = 200 * 1024;
 
-export function verdictOf(text) {
-  return /^\s*\**Verdict:?\**\s*:?\s*(PASS|FAIL|QUESTION)\b/im.exec(text ?? '')?.[1] ?? null;
-}
+export { verdictOf };
 
 // LIMIT and ERROR when Claude did not finish; otherwise the reviewer's own verdict, or ERROR without one.
 export function verdictOfRun({ isError, text }) {

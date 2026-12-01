@@ -57,7 +57,7 @@ import {
 } from './review-threads.mjs';
 import { emptyTrash, removeCopy } from './copies.mjs';
 import { knowledgeSection, knowledgeSyncDue, syncKnowledge } from './knowledge.mjs';
-import { DESIGN_BUDGET_USD, DESIGN_ROLE, DESIGN_TOOLS, designCheckStep, designRecheckMessage, designResult, designSection, designStep, PROTOTYPE_INDEX, withDesignSection } from './design-check.mjs';
+import { DESIGN_BUDGET_USD, DESIGN_ROLE, DESIGN_TOOLS, designCheckStep, designRecheckMessage, designResult, designSection, designStep, PROTOTYPE_INDEX, PROTOTYPE_MISSING, webFiles, withDesignSection } from './design-check.mjs';
 import { runProcess } from './session-process.mjs';
 import { createSmokeTrigger } from './smoke.mjs';
 import { appendLedger, readQueue as readQueueFile, updateItem as updateQueueItem, writeQueue as writeQueueFile } from './store.mjs';
@@ -401,7 +401,8 @@ async function maybeSyncKnowledge(force = false) {
 // message. Returns what the session left: its status, its report and what it cost.
 // `opts` are for a session that is not one of the two builders (the design check): `tools` instead of the builders'
 // tools, `vars` more values for the role's prompt, `savedDocuments` to read the documents the builders got instead of
-// Linear again.
+// Linear again, `neverAsk` to end with the status 'unstartable' instead of a question to Yoan when the task cannot
+// start a session.
 async function runSession(task, role, wt, budget, opts = {}) {
   const runtime = ensureRuntime();
   const sessions = task.sessions ?? {};
@@ -422,6 +423,7 @@ async function runSession(task, role, wt, budget, opts = {}) {
     const saved = opts.savedDocuments ? readJson(documentsFile(task), null) : null;
     const { docs, unreadable } = saved ? { docs: saved, unreadable: [] } : await readTaskDocuments(task, text);
     const gate = sessionGate({ text, unreadable });
+    if (gate.action === 'ask' && opts.neverAsk) return { status: 'unstartable', text: gate.what, report: '', session: null };
     if (gate.action === 'ask') {
       await askYoan(task, {
         kind: 'documents', role,
@@ -677,9 +679,9 @@ async function stepCode(task) {
     });
     return;
   }
-  // A frontend task whose web files changed since the last design check is compared with the prototype before the
-  // push (design-check.mjs); every other task is pushed as before.
-  const design = designCheckStep({ role: task.role ?? null, files: filesSinceDesignCheck(task, wt), hasPrototype: Boolean(prototypeIndex()) });
+  // A frontend task whose web files changed since the last design check, or that comes from a design round, is
+  // compared with the prototype before the push (design-check.mjs); every other task is pushed as before.
+  const design = designCheckStep({ role: task.role ?? null, files: filesSinceDesignCheck(task, wt), hasPrototype: Boolean(prototypeIndex()), afterDesignRound: designRound });
   if (design.log) log(`${task.issue}: ${design.log}`);
   // A design round's report joins the one it follows: before the PR the summary of the code, after it the fix round's.
   const reports = (first) => [first, r.report].filter(Boolean).join('\n\n');
@@ -720,15 +722,15 @@ function filesSinceDesignCheck(task, wt) {
 async function stepDesign(task) {
   const wt = ensureWorktree(task);
   const head = git(wt, ['rev-parse', 'HEAD']);
-  const files = gitZ(wt, ['diff', '--no-renames', '--name-only', '-z', 'origin/main...HEAD']).filter((file) => file.startsWith('apps/web/'));
+  const files = webFiles(gitZ(wt, ['diff', '--no-renames', '--name-only', '-z', 'origin/main...HEAD']));
   // The folder went away after the implementer's step: skipped with one line, the task goes on as it was.
   if (!prototypeIndex()) {
-    log(`${task.issue}: the knowledge folder or its ${PROTOTYPE_INDEX} is missing; the design check is skipped`);
+    log(`${task.issue}: ${PROTOTYPE_MISSING}`);
     updateItem(task.issue, { stage: 'publish', message: undefined });
     return publish(readQueue().find((t) => t.issue === task.issue));
   }
-  const r = await runSession(task, DESIGN_ROLE, wt, DESIGN_BUDGET_USD, { tools: [...DESIGN_TOOLS], savedDocuments: true, vars: { FILES: files.join('\n') } });
-  if (r.status === 'asked') return;
+  // A session that cannot start (the task's text lost its criteria) is a check without a result, never a question.
+  const r = await runSession(task, DESIGN_ROLE, wt, DESIGN_BUDGET_USD, { tools: [...DESIGN_TOOLS], savedDocuments: true, neverAsk: true, vars: { FILES: files.join('\n') } });
   // The Max limit is waited for like in every step; a limit that does not reset skips the check instead of asking.
   if (r.status === 'limit' && (task.limitWaits ?? 0) < MAX_LIMIT_WAITS) {
     await settleSession(task, DESIGN_ROLE, r);
