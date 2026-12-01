@@ -51,7 +51,7 @@ test('findings on lines of the diff become inline comments; the others stay in t
     '- warning packages/other.ts:4 - извън диффа.',
     '- info packages/vat.ts:99 - извън hunk-а.',
   ].join('\n');
-  assert.deepEqual(inlineComments(text, lines), [{ path: 'packages/vat.ts', line: 11, side: 'RIGHT', body: '**critical**: клетка 18 е за услуги извън ЕС. Rule: bg-vat. Fix: 17.' }]);
+  assert.deepEqual(inlineComments(text, lines), [{ path: 'packages/vat.ts', line: 11, side: 'RIGHT', body: '**critical**: клетка 18 е за услуги извън ЕС.\n\n**Поправка:** 17.\n\n**Доказателство:** bg-vat.' }]);
 });
 
 test('a marker quoted in the reviewer\'s text is taken out; the job\'s own marker is the one read', () => {

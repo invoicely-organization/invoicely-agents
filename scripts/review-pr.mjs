@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isLimitText, nitsWereSentBack } from '../factory/lib.mjs';
-import { parseFinding, scoredVerdict, scoreText } from '../factory/review-score.mjs';
+import { dimensionTable, findingComment, parseFinding, scoredVerdict, scoreText } from '../factory/review-score.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MAX_DIFF = 200 * 1024;
@@ -59,7 +59,7 @@ export function inlineComments(text, lines) {
   for (const raw of (text ?? '').split('\n')) {
     const found = parseFinding(raw);
     if (!found?.path) continue;
-    if (lines.get(found.path)?.has(found.line)) comments.push({ path: found.path, line: found.line, side: 'RIGHT', body: `**${found.word}**: ${found.text}` });
+    if (lines.get(found.path)?.has(found.line)) comments.push({ path: found.path, line: found.line, side: 'RIGHT', body: findingComment(found) });
   }
   return comments;
 }
@@ -107,6 +107,8 @@ export function reviewBody({ verdict, text, costUsd, sha, score = null, counts =
   const scored = score === null ? '' : ` score=${score.toFixed(2)} critical=${counts?.critical ?? 0} nitnow=${counts?.nitNow ?? 0} nit=${counts?.nit ?? 0} suggestion=${counts?.suggestion ?? 0}`;
   return [
     score === null ? head : `${head} · оценка ${scoreText(score)}${accepted}`, '',
+    // The six dimensions with their scores, for a reader who opens only the top of the review.
+    ...(score === null ? [] : [dimensionTable(text, { counts: counts ?? undefined }), '']),
     (text ?? '').replace(/<!--|-->/g, '').slice(0, 60000), '',
     `<sub>Цена на прегледа: $${costUsd.toFixed(2)} по API цена (дял от лимита на Max).</sub>`,
     `<!-- invoicely-review verdict=${verdict} sha=${sha} cost=${costUsd.toFixed(4)}${scored} -->`,
