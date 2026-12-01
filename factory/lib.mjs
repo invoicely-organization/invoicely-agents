@@ -38,11 +38,13 @@ export function fillTemplate(template, vars) {
 // The argv runSession passes to `claude` for a role's session: a continued one resumes `resume`, a new one gets
 // `sessionId` up front. --setting-sources project,local keeps Yoan's ~/.claude/settings.json out of the session: its
 // Read denies (node_modules, lockfiles) would otherwise become sandbox read denies and stop `pnpm install` (INV-70).
-export function sessionArgs({ role, prompt, pluginDir, sandboxFile, resume, sessionId, budget, tools = [] }) {
+// model, when set, overrides the model of the agent file (INV-97 К7).
+export function sessionArgs({ role, prompt, pluginDir, sandboxFile, resume, sessionId, budget, tools = [], model = null }) {
   const start = resume ? ['--resume', resume] : sessionId ? ['--session-id', sessionId] : [];
   return [
     '-p', prompt, ...start,
     '--agent', `invoicely-agents:${role}`, '--plugin-dir', pluginDir, '--settings', sandboxFile, '--setting-sources', 'project,local',
+    ...(model ? ['--model', model] : []),
     '--permission-mode', 'acceptEdits', '--output-format', 'json',
     ...(budget == null ? [] : ['--max-budget-usd', String(budget)]),
     ...(tools.length ? ['--allowedTools', ...tools] : []),
@@ -393,9 +395,68 @@ export function budgetAnswer(text) {
 
 // --- The queue ---
 
-// The next step to run: the first task that is not waiting for its review and not waiting for a limit to reset.
+// A task may run a step when it is not waiting for its review and not waiting for a limit to reset.
+const isRunnable = (t, now) => t.stage !== 'review' && !(t.waitUntil && Date.parse(t.waitUntil) > now.getTime());
+
+// The next step to run: the first runnable task.
 export function nextRunnable(queue, now = new Date()) {
-  return queue.find((t) => t.stage !== 'review' && !(t.waitUntil && Date.parse(t.waitUntil) > now.getTime())) ?? null;
+  return queue.find((t) => isRunnable(t, now)) ?? null;
+}
+
+// --- Sessions at once (INV-97) ---
+
+// Sessions the runner runs at once when config.json does not say (К9).
+export const DEFAULT_MAX_SESSIONS = 5;
+
+export function maxSessionsOf(config) {
+  const max = config?.maxSessions;
+  return Number.isInteger(max) && max >= 1 ? max : DEFAULT_MAX_SESSIONS;
+}
+
+// The tasks that may start a step now: runnable, not one with a step in progress (running), one per task, up to max
+// sessions in all, and none before the shared Claude limit resets (limitUntil, ms or Date). Taken in turn: the scan
+// starts after the last running task in the queue and wraps around, so a task that just ended a step lets the waiting
+// ones go first (К1: the fourth task starts as soon as one ends). With nothing running it starts at the head, as
+// nextRunnable does. Returned in queue order.
+export function runnableBatch(queue, { now = new Date(), running = new Set(), max = DEFAULT_MAX_SESSIONS, limitUntil = 0 } = {}) {
+  if (now.getTime() < new Date(limitUntil || 0).getTime()) return [];
+  const room = max - running.size;
+  const after = queue.reduce((at, t, i) => (running.has(t.issue) ? i + 1 : at), 0);
+  const taken = new Set(running);
+  const picked = new Set();
+  for (const t of [...queue.slice(after), ...queue.slice(0, after)]) {
+    if (picked.size >= room) break;
+    if (taken.has(t.issue) || !isRunnable(t, now)) continue;
+    taken.add(t.issue);
+    picked.add(t);
+  }
+  return queue.filter((t) => picked.has(t));
+}
+
+export function sessionsLine(count) {
+  return `${count} ${count === 1 ? 'session' : 'sessions'} running`;
+}
+
+// The ledger entry of a wait for the Claude limit: when it resets and how many sessions run (К4).
+export function limitWaitEntry({ until, running }) {
+  return { status: 'limit_wait', until: new Date(until).toISOString(), running };
+}
+
+// `factory status`: one line per running session, with its task, role and whole minutes (К5).
+export function statusLines(sessions, now = new Date()) {
+  return (sessions ?? []).map((s) => {
+    const minutes = Math.max(0, Math.floor((now.getTime() - Date.parse(s.startedAt)) / 60000));
+    return `${s.issue} ${s.role} ${Number.isNaN(minutes) ? '?' : minutes} min`;
+  });
+}
+
+// The model for the implementer's hard fix rounds (К7); test-author and the reviewer stay on the agent file's model.
+export const FABLE_MODEL = 'claude-fable-5-2';
+export const FABLE_FROM_ROUND = 4;
+
+// The --model of a session, or null for the agent file's model. round: the fix round as roundStep counts it.
+export function sessionModel({ role, round }) {
+  return role === 'implementer' && Number(round) >= FABLE_FROM_ROUND ? FABLE_MODEL : null;
 }
 
 // --- The summary in Linear ---

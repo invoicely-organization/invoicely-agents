@@ -19,7 +19,9 @@
 // twice stop a task. In Linear the runner writes at most 5 lines and 800 characters; everything else is in the PR.
 //
 //   factory queue run              the runner (launchd runs it as com.invoicely.runner)
-//   factory status                 the queue, locks and the last runs
+//   factory status                 the sessions in progress, the queue, locks and the last runs
+//
+// Up to maxSessions steps (config.json, 5 by default) run at once, each on a different task in its own copy (INV-97).
 //   factory pause [--wait] | resume
 //   factory requeue <INV-xx> [--message <text>]   put back a task that waits for Yoan, without his answer in Linear
 //   factory clean [--dry-run]      copies and branches of finished tasks
@@ -38,11 +40,12 @@ import { cleanupSummary, oldLogs, parseWorktrees, planCleanup } from './janitor.
 import { linearClient, mention } from './linear.mjs';
 import { answerAfter, planFromReady } from './linear-sync.mjs';
 import {
-  blockBody, budgetAnswer, budgetStep, classify, entryCosts, fillTemplate, findingLines, isReviewCheck, LINEAR_COMMENT_LIMIT, linearText, mergedStep,
-  minutesBetween, newQueueEntry, nextRunnable, parseOutcome, parseResult, prReportBody, questionStep, retryAt, reviewDecision, reviewQuestionStep,
-  reviewStuckStep, reviewText, roundStep, servicePlist, sessionArgs, statusAction, stoppedTaskPlan, summaryBody, taskCost,
-  transcriptFile,
+  blockBody, budgetAnswer, budgetStep, classify, entryCosts, fillTemplate, findingLines, isReviewCheck, LINEAR_COMMENT_LIMIT, limitWaitEntry, linearText,
+  maxSessionsOf, mergedStep, minutesBetween, newQueueEntry, parseOutcome, parseResult, prReportBody, questionStep, retryAt, reviewDecision,
+  reviewQuestionStep, reviewStuckStep, reviewText, roundStep, runnableBatch, servicePlist, sessionArgs, sessionModel, sessionsLine, statusAction,
+  statusLines, stoppedTaskPlan, summaryBody, taskCost, transcriptFile,
 } from './lib.mjs';
+import { appendLedger, readQueue as readQueueFile, updateItem as updateQueueItem, writeQueue as writeQueueFile } from './store.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
@@ -126,29 +129,22 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // --- The queue and the ledger ---
 
+// Several steps run at once (INV-97): store.mjs writes the queue and the ledger without losing a change.
 function readQueue() {
-  return readJson(QUEUE, []);
+  return readQueueFile(QUEUE);
 }
 
 function writeQueue(queue) {
-  fs.writeFileSync(QUEUE, JSON.stringify(queue, null, 2));
+  writeQueueFile(QUEUE, queue);
 }
 
 // Change one queue item by its task id; null removes it. The file is re-read, so edits made meanwhile stay.
 function updateItem(issue, change) {
-  const queue = readQueue();
-  const at = queue.findIndex((t) => t.issue === issue);
-  if (at === -1) return;
-  if (change === null) queue.splice(at, 1);
-  else {
-    queue[at] = { ...queue[at], ...change };
-    for (const key of Object.keys(queue[at])) if (queue[at][key] === undefined) delete queue[at][key];
-  }
-  writeQueue(queue);
+  updateQueueItem(QUEUE, issue, change);
 }
 
 function ledger(entry) {
-  fs.appendFileSync(LEDGER, `${JSON.stringify({ ended: new Date().toISOString(), ...entry })}\n`);
+  appendLedger(LEDGER, { ended: new Date().toISOString(), ...entry });
 }
 
 function readLedger() {
@@ -256,10 +252,11 @@ async function push(task, wt) {
 
 const CONTINUE = 'You were interrupted (the usage limit, a restart or the Mac turned off). Continue exactly where you stopped and finish the same instructions, ending with the RESULT line.';
 
-// The tasks whose session runs now: lock files of a process that is gone (a power cut) do not count.
-function activeLocks() {
-  return fs.readdirSync(path.join(STATE, 'locks')).filter((file) => {
-    const pid = Number(readJson(path.join(STATE, 'locks', file), {}).pid);
+// The tasks whose step runs now, with what their lock file says (pid, since, and the role and startedAt of the
+// session once it runs): lock files of a process that is gone (a power cut) do not count.
+function activeLockInfos() {
+  return fs.readdirSync(path.join(STATE, 'locks')).map((file) => ({ ...readJson(path.join(STATE, 'locks', file), {}), issue: file.replace(/\.lock$/, '') })).filter((info) => {
+    const pid = Number(info.pid);
     if (!pid) return false;
     try {
       process.kill(pid, 0);
@@ -267,7 +264,18 @@ function activeLocks() {
     } catch (error) {
       return error.code === 'EPERM';
     }
-  }).map((file) => file.replace(/\.lock$/, ''));
+  });
+}
+
+function activeLocks() {
+  return activeLockInfos().map((info) => info.issue);
+}
+
+// The session in a task's lock file, for `factory status` (К5).
+function markLock(issue, fields) {
+  const file = path.join(STATE, 'locks', `${issue}.lock`);
+  const held = readJson(file, null);
+  if (held?.pid === process.pid) fs.writeFileSync(file, JSON.stringify({ ...held, ...fields }));
 }
 
 function lock(issue) {
@@ -320,6 +328,15 @@ function runClaude(args, cwd, logFile, role, onStart = () => {}) {
   });
 }
 
+// The model in the agent file's front matter (agents/<role>.md in the plugin's copy), for the ledger.
+function agentModel(runtime, role) {
+  try {
+    return /^model:\s*(\S+)/m.exec(fs.readFileSync(path.join(runtime, 'agents', `${role}.md`), 'utf8'))?.[1] ?? 'agent default';
+  } catch {
+    return 'agent default';
+  }
+}
+
 // A session can be resumed only when Claude Code kept its transcript; one that never started cannot.
 function sessionExists(cwd, id) {
   return fs.existsSync(transcriptFile(HOME, cwd, id));
@@ -350,7 +367,9 @@ async function readTaskDocuments(task, text) {
 async function runSession(task, role, wt, budget) {
   const runtime = ensureRuntime();
   const sessions = task.sessions ?? {};
-  const base = { role, pluginDir: runtime, sandboxFile: SANDBOX, budget, tools: [...COMMON_TOOLS, ...(REPO_TOOLS[task.repo] ?? [])] };
+  // The implementer's fix rounds 4 and 5 run on Fable; every other session on its agent file's model (К7).
+  const model = sessionModel({ role, round: task.stage === 'fix' ? task.round : 0 });
+  const base = { role, pluginDir: runtime, sandboxFile: SANDBOX, budget, model, tools: [...COMMON_TOOLS, ...(REPO_TOOLS[task.repo] ?? [])] };
   let args;
   let id = sessions[role] && sessionExists(wt, sessions[role]) ? sessions[role] : null;
   if (sessions[role] && !id) log(`${task.issue}: ${role} session ${sessions[role]} has no transcript, so a new session starts`);
@@ -384,7 +403,9 @@ async function runSession(task, role, wt, budget) {
   }
   const started = new Date();
   const logFile = path.join(STATE, 'logs', `${task.issue}-${role}-${started.toISOString().replace(/[:.]/g, '-')}.log`);
-  log(`${task.issue}: ${role} starts in ${wt}${resumed ? ' (resumed)' : ''}, cap $${budget}`);
+  const modelName = model ?? agentModel(runtime, role);
+  markLock(task.issue, { role, startedAt: started.toISOString() });
+  log(`${task.issue}: ${role} starts in ${wt}${resumed ? ' (resumed)' : ''}, cap $${budget}, model ${modelName}`);
   // Once claude runs, a restart resumes the session instead of repeating the instructions. Not before: a claude that
   // does not start leaves the step's message (findings, Yoan's answer) in the queue for the next try.
   const { code, stdout, spawnError } = await runClaude(args, wt, logFile, role, () => updateItem(task.issue, { message: CONTINUE, resumeNow: undefined }));
@@ -395,7 +416,7 @@ async function runSession(task, role, wt, budget) {
   const session = result.sessionId || id;
   const runCost = result.costUsd == null ? null : entryCosts([...readLedger(), { session, sessionCostUsd: result.costUsd }]).at(-1);
   ledger({
-    issue: task.issue, role, stage: task.stage, branch: task.branch, session, started: started.toISOString(), ended: ended.toISOString(),
+    issue: task.issue, role, stage: task.stage, branch: task.branch, session, model: modelName, started: started.toISOString(), ended: ended.toISOString(),
     minutes: minutesBetween(started, ended), status, exitCode: code, costUsd: runCost, sessionCostUsd: result.costUsd, turns: result.turns, log: logFile,
   });
   log(`${task.issue}: ${role} ${status}${runCost == null ? '' : ` $${runCost.toFixed(2)}`}`);
@@ -418,6 +439,8 @@ async function settleSession(task, role, r) {
     }
     const until = retryAt(r.text);
     limitUntil = Math.max(limitUntil, until.getTime());
+    // Every wait for the limit is in the ledger, to see whether a bigger plan is needed (К4).
+    ledger({ ...limitWaitEntry({ until, running: running.size }), issue: task.issue, role });
     updateItem(task.issue, { waitUntil: until.toISOString(), limitWaits: waits, message: CONTINUE, sessions: { ...(task.sessions ?? {}), [role]: r.session } });
     log(`${task.issue}: ${role} stopped by the Max limit; again at ${until.toString()}`);
     return true;
@@ -768,6 +791,7 @@ async function processReview(task) {
       log(`${task.issue}: the review job runs again`);
       return undefined;
     case 'limit-wait':
+      ledger({ ...limitWaitEntry({ until: d.until, running: running.size }), issue: task.issue, role: 'reviewer' });
       updateItem(task.issue, { waitUntil: d.until, limitWaits: (task.limitWaits ?? 0) + 1 });
       log(`${task.issue}: the review waits for the Max limit; again at ${d.until}`);
       return undefined;
@@ -1272,7 +1296,7 @@ async function maybeCleanup() {
 // Before each round: the main checkout follows origin/main, so that merged changes to the runner and the agents take
 // effect. When the runner's own code changed, a runner under launchd exits and launchd starts the new code.
 function updateRunnerCode() {
-  if (!RUNS_FROM_REPO || !startCommit) return;
+  if (!RUNS_FROM_REPO || !startCommit || restartWanted) return;
   try {
     const branch = git(AGENTS_REPO, ['symbolic-ref', '--short', 'HEAD']);
     const dirty = git(AGENTS_REPO, ['status', '--porcelain', '--untracked-files=no']) !== '';
@@ -1284,8 +1308,9 @@ function updateRunnerCode() {
     git(AGENTS_REPO, ['merge', '-q', '--ff-only', 'origin/main']);
     if (git(AGENTS_REPO, ['diff', '--name-only', startCommit, 'HEAD', '--', 'factory/', 'hooks/lib/']) === '') return;
     if (process.env.INVOICELY_SERVICE === '1') {
-      log('the runner code changed in main; exiting so that launchd starts the new code');
-      process.exit(0);
+      // Sessions in progress finish first: runQueue starts no new one and exits when none runs.
+      restartWanted = true;
+      return;
     }
     logOnce(`code:${git(AGENTS_REPO, ['rev-parse', 'HEAD'])}`, 'the runner code changed in main; restart the runner to use it');
   } catch (error) {
@@ -1297,6 +1322,36 @@ function updateRunnerCode() {
 
 // The Max limit is shared by every session: once one hits it, no new session starts before the reset.
 let limitUntil = 0;
+// Up to maxSessions steps run at once, each on a different task (INV-97): the task id and when its step started.
+const running = new Map();
+// A step that could not even start is tried again after this time (ms), without holding a session.
+const retryAfter = new Map();
+// The runner's code changed in main: no new step starts, and the runner exits once none runs.
+let restartWanted = false;
+// Wakes runQueue's wait when a step ends, so that the next task takes its place at once (К1). A step that ends while
+// runQueue is busy elsewhere makes its next wait end at once.
+let woken = false;
+let endNap = null;
+
+function wake() {
+  if (endNap) endNap();
+  else woken = true;
+}
+
+function nap(ms) {
+  if (woken) {
+    woken = false;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => endNap(), ms);
+    endNap = () => {
+      clearTimeout(timer);
+      endNap = null;
+      resolve();
+    };
+  });
+}
 
 async function runStep(task) {
   const unlock = lock(task.issue);
@@ -1310,47 +1365,80 @@ async function runStep(task) {
   }
 }
 
+// A step that failed before its end. One that could not even start (no network after the Mac wakes, GitHub down)
+// keeps its place and is tried again in 5 minutes; after 6 failed starts in a row Yoan is asked.
+async function stepFailed(task, error) {
+  if (error instanceof OverBudget) return;
+  const failures = (task.startFailures ?? 0) + 1;
+  log(`${task.issue}: could not run (${failures}/6): ${error.message.split('\n')[0]}`);
+  if (failures < 6) {
+    updateItem(task.issue, { startFailures: failures });
+    retryAfter.set(task.issue, Date.now() + 5 * 60 * 1000);
+    return;
+  }
+  updateItem(task.issue, { startFailures: undefined });
+  await askYoan(task, {
+    kind: 'error', role: null, what: 'runner-ът не може да пусне стъпката 6 пъти подред.',
+    todo: 'виж грешката по-долу и пиши тук "опитай пак", когато е наред. Предложение: "опитай пак".', ifNot: 'задачата стои.',
+    details: error.message.slice(0, 1500),
+  });
+}
+
+// One step in the background: it holds its task's place in `running` until it ends, then wakes runQueue.
+function startStep(task) {
+  running.set(task.issue, { since: new Date().toISOString() });
+  retryAfter.delete(task.issue);
+  runStep(task)
+    .catch((error) => stepFailed(task, error))
+    .catch((error) => log(`${task.issue}: ${error.message.split('\n')[0]}`))
+    .finally(() => {
+      running.delete(task.issue);
+      wake();
+    });
+}
+
+// The steps that may start now: up to maxSessions at once, one per task, none while the Claude limit holds (К1-К4).
+// Tasks whose question the runner answered itself come first (resumeNow).
+function nextBatch(queue, onlyUrgent = false) {
+  const now = Date.now();
+  const ready = queue.filter((t) => !(retryAfter.get(t.issue) > now));
+  const options = { now: new Date(now), running: new Set([...running.keys(), ...activeLocks()]), max: maxSessionsOf(config), limitUntil };
+  const urgent = runnableBatch(ready.filter((t) => t.resumeNow), options);
+  if (onlyUrgent) return urgent;
+  const rest = runnableBatch(ready, { ...options, running: new Set([...options.running, ...urgent.map((t) => t.issue)]) });
+  return [...urgent, ...rest];
+}
+
 async function runQueue() {
+  log(`the runner starts; up to ${maxSessionsOf(config)} sessions at once`);
   for (;;) {
+    if (restartWanted) {
+      if (running.size === 0) {
+        log('the runner code changed in main; exiting so that launchd starts the new code');
+        process.exit(0);
+      }
+      logOnce(`restart:${running.size}`, `the runner code changed in main; it restarts when the ${sessionsLine(running.size)} end`);
+      await nap(60 * 1000);
+      continue;
+    }
     if (fs.existsSync(PAUSED)) {
-      logOnce(`paused:${fs.statSync(PAUSED).mtimeMs}`, 'paused: no sessions, merges or clean-up until `factory resume`');
-      await sleep(60 * 1000);
+      logOnce(`paused:${fs.statSync(PAUSED).mtimeMs}`, 'paused: no new sessions, merges or clean-up until `factory resume`');
+      await nap(60 * 1000);
       continue;
     }
     // A session whose question the runner answered itself goes on at once, before Linear, reviews or clean-up (К1).
-    const urgent = Date.now() < limitUntil ? null : nextRunnable(readQueue().filter((t) => t.resumeNow));
-    if (!urgent) {
+    if (nextBatch(readQueue(), true).length === 0) {
       updateRunnerCode();
+      if (restartWanted) continue;
       await syncFromLinear();
       await processReviews();
       await maybeCleanup();
     }
     const queue = readQueue();
-    const task = Date.now() < limitUntil ? null : (urgent ? queue.find((t) => t.issue === urgent.issue) : null) ?? nextRunnable(queue);
-    if (!task) {
-      await sleep((queue.length ? 2 : 5) * 60 * 1000);
-      continue;
-    }
-    try {
-      await runStep(task);
-    } catch (error) {
-      if (error instanceof OverBudget) continue;
-      // A step that could not even start (no network after the Mac wakes, GitHub down) keeps its place and is tried
-      // again in 5 minutes; after 6 failed starts in a row Yoan is asked.
-      const failures = (task.startFailures ?? 0) + 1;
-      log(`${task.issue}: could not run (${failures}/6): ${error.message.split('\n')[0]}`);
-      if (failures < 6) {
-        updateItem(task.issue, { startFailures: failures });
-        await sleep(5 * 60 * 1000);
-        continue;
-      }
-      updateItem(task.issue, { startFailures: undefined });
-      await askYoan(task, {
-        kind: 'error', role: null, what: 'runner-ът не може да пусне стъпката 6 пъти подред.',
-        todo: 'виж грешката по-долу и пиши тук "опитай пак", когато е наред. Предложение: "опитай пак".', ifNot: 'задачата стои.',
-        details: error.message.slice(0, 1500),
-      });
-    }
+    const batch = nextBatch(queue);
+    for (const task of batch) startStep(task);
+    if (batch.length) log(sessionsLine(running.size));
+    await nap((queue.length || running.size ? 2 : 5) * 60 * 1000);
   }
 }
 
@@ -1400,7 +1488,7 @@ async function main() {
   if (command === 'queue' && sub === 'run') return runQueue();
   if (command === 'pause') {
     fs.writeFileSync(PAUSED, `${new Date().toISOString()}\n`);
-    console.log('paused: the runner finishes the session that runs now and then starts nothing until `factory resume`');
+    console.log('paused: the runner finishes the sessions that run now and then starts nothing until `factory resume`');
     if (sub === '--wait' || rest.includes('--wait')) {
       while (activeLocks().length > 0) {
         console.log(`waiting for ${activeLocks().join(', ')} to finish`);
@@ -1464,6 +1552,12 @@ async function main() {
   if (command === 'status') {
     const entries = readLedger();
     console.log(fs.existsSync(PAUSED) ? 'paused' : 'running (if the service is loaded: factory service status)');
+    // Every session in progress: its task, its role and how long it has run (К5).
+    const sessions = activeLockInfos().filter((info) => info.role && info.startedAt);
+    console.log(`sessions: ${sessions.length} of up to ${maxSessionsOf(config)}`);
+    for (const line of statusLines(sessions)) console.log(`  ${line}`);
+    const waits = entries.filter((e) => e.status === 'limit_wait');
+    if (waits.length) console.log(`limit waits: ${waits.length}, the last until ${waits.at(-1).until} with ${waits.at(-1).running} running`);
     console.log('queue:');
     for (const t of readQueue()) {
       const cost = taskCost(entries, t.issue, t.since);
