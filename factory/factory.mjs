@@ -91,8 +91,10 @@ try {
 }
 
 // What the sessions may run. They do not commit, merge, push or open PRs: the runner does, as the bot.
+// WebFetch and WebSearch: read-only internet for test-author and implementer (INV-185, Yoan 01.12.2026). They do not go
+// through the Bash sandbox network, so factory/sandbox.json keeps GitHub and npm only. The reviewer in CI has neither.
 const COMMON_TOOLS = [
-  'Agent', 'Read', 'Write', 'Edit', 'Glob', 'Grep',
+  'Agent', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebFetch', 'WebSearch',
   'Bash(git status:*)', 'Bash(git diff:*)', 'Bash(git log:*)', 'Bash(git show:*)', 'Bash(ls:*)', 'Bash(mkdir:*)',
 ];
 const REPO_TOOLS = {
