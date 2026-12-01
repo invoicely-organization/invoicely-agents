@@ -33,7 +33,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { conflictDetails, conflictOwners, conflictSides, mergeInProgress, policyViolations, settleConflicts, unmergedFiles } from './git-check.mjs';
+import { conflictDetails, conflictOwners, conflictSides, mergeInProgress, openConflicts, policyViolations, settleConflicts, unmergedFiles } from './git-check.mjs';
 import { appSettings, installationToken, sessionEnv, writeGhConfig } from './github-app.mjs';
 import { documentsBlock, linearDocument, linearGlossary, prDocumentsSection, selfDecideMessage, sessionGate, SOURCE_DOCUMENTS, taskDocuments } from './documents.mjs';
 import { cleanupSummary, oldLogs, parseWorktrees, planCleanup } from './janitor.mjs';
@@ -530,6 +530,15 @@ async function guardFailed(task, role, violations, conflicts = []) {
 // test-author: the tests of a new task, or its answer when the implementer called a test wrong.
 async function stepTests(task) {
   const wt = ensureWorktree(task);
+  // test-author's conflict step on a copy whose merge of main is no longer open (a copy made again after a restart):
+  // the runner merges main again, and the conflicts, if any, go on by role, so the merge is still one commit (К5).
+  if (task.stage === 'tests-conflict' && !mergeInProgress(wt)) {
+    log(`${task.issue}: the merge of main for test-author's conflicts is no longer open; main is merged again`);
+    const again = await mergeMainAgain(task, wt);
+    if (again.conflicts) return routeConflicts(task, wt, again.conflicts);
+    updateItem(task.issue, { stage: 'publish', message: undefined, testConflictTries: undefined, conflictTries: undefined, freshConflict: undefined, guardRetry: undefined });
+    return publish(readQueue().find((t) => t.issue === task.issue));
+  }
   const before = git(wt, ['rev-parse', 'HEAD']);
   const r = await runSession(task, 'test-author', wt, await budgetFor(task));
   if (await settleSession(task, 'test-author', r)) return;
@@ -537,9 +546,10 @@ async function stepTests(task) {
   const violations = guardViolations(wt, before, 'test-author');
   // A merge of main with conflicts in test files (INV-187): test-author's resolved files are staged, nothing is
   // committed until every conflict is resolved (К5: one merge commit).
+  // A session that wrote outside its role gets nothing staged: its files stay its own on the next try.
+  if (violations.length) return guardFailed(task, 'test-author', violations);
   const merging = mergeInProgress(wt);
   const { unresolved } = merging ? settleConflicts(wt) : { unresolved: [] };
-  if (violations.length) return guardFailed(task, 'test-author', violations);
   if (merging) return testConflictsLeft(task, wt, unresolved);
   const dispute = task.stage === 'tests-fix';
   // Committed here and pushed with the code: a PR never shows the implementer's work half done.
@@ -568,7 +578,9 @@ async function stepCode(task) {
   // settled by the runner after an earlier step (INV-187 К5), so the implementer's own ones must still be unmerged here.
   const violations = guardViolations(wt, before, 'implementer');
   // A conflict is resolved by its content: files without markers are staged here, before the conflict check (INV-186 К10).
-  const { unresolved } = mergeInProgress(wt) ? settleConflicts(wt) : { unresolved: [] };
+  // A session that wrote outside its role gets nothing staged, so that its files stay its own on the next try.
+  const merging = mergeInProgress(wt);
+  const { unresolved } = !merging ? { unresolved: [] } : violations.length ? openConflicts(wt) : settleConflicts(wt);
   if (violations.length) return guardFailed(task, 'implementer', violations, unresolved);
   if (unresolved.length) return conflictLeft(task, wt, unresolved);
   if (r.status === 'test_wrong') {

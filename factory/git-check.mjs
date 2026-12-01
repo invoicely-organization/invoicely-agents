@@ -26,16 +26,20 @@ export function hasConflictMarkers(text) {
 // The agent may not run git add, so a file it resolved stays "unmerged" in the index: the runner stages every unmerged
 // file without markers itself (a file deleted in the copy is staged as deleted) and lists those that still have them.
 export function settleConflicts(wt) {
+  const { resolved, unresolved } = openConflicts(wt);
+  for (const file of resolved) git(wt, ['add', '-A', '--', file]);
+  return { resolved, unresolved };
+}
+
+// The same split as settleConflicts, without staging anything: for a session that wrote outside its role, whose files
+// the runner must not take as settled (a staged conflict file counts as the runner's in touchedFiles, INV-187).
+export function openConflicts(wt) {
   const resolved = [];
   const unresolved = [];
   for (const file of unmergedFiles(wt)) {
     const full = path.join(wt, file);
-    if (fs.existsSync(full) && hasConflictMarkers(fs.readFileSync(full, 'utf8'))) {
-      unresolved.push(file);
-      continue;
-    }
-    git(wt, ['add', '-A', '--', file]);
-    resolved.push(file);
+    if (fs.existsSync(full) && hasConflictMarkers(fs.readFileSync(full, 'utf8'))) unresolved.push(file);
+    else resolved.push(file);
   }
   return { resolved, unresolved };
 }
@@ -87,7 +91,10 @@ function mergeFile(wt, ours, base, theirs) {
     });
     const style = gitRun(wt, ['config', '--get', 'merge.conflictStyle']).out.toString().trim();
     const flag = style === 'diff3' ? ['--diff3'] : style === 'zdiff3' ? ['--zdiff3'] : [];
-    const r = gitRun(wt, ['merge-file', '-p', ...flag, ...files]);
+    // git merge (merge-ort) compares lines with histogram, not with merge-file's default myers
+    // (https://git-scm.com/docs/merge-strategies). A git too old for the option answers with a usage error (129).
+    let r = gitRun(wt, ['merge-file', '-p', '--diff-algorithm=histogram', ...flag, ...files]);
+    if (r.code >= 128) r = gitRun(wt, ['merge-file', '-p', ...flag, ...files]);
     return { clean: r.code === 0, out: r.out };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -129,7 +136,8 @@ function untouchedConflict(wt, file) {
 //   - still in conflict and exactly as git left it, with git's markers (К5: another role's conflict, untouched);
 //   - a conflict the runner already settled after an earlier step and unchanged since (К5: test-author's resolution).
 // Any other change, a deleted test included, is the session's (К2). The runner checks a session before it settles the
-// session's own conflicts, so the last case is never the session's own resolution.
+// session's own conflicts, and settles none of them when the session wrote outside its role, so the last case is never
+// the session's own resolution, also not on its second try.
 export function touchedFiles(wt, before) {
   const files = new Set([...gitZ(wt, ['diff', '--no-renames', '--name-only', '-z', before]), ...gitZ(wt, ['ls-files', '--others', '--exclude-standard', '-z'])]);
   if (!mergeInProgress(wt)) return [...files];
