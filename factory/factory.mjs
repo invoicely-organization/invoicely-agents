@@ -45,6 +45,7 @@ import {
   reviewQuestionStep, reviewStuckStep, reviewText, roundStep, runnableBatch, servicePlist, sessionArgs, sessionModel, sessionsLine, statusAction,
   statusLines, stoppedTaskPlan, summaryBody, taskCost, transcriptFile,
 } from './lib.mjs';
+import { ciLog } from './ci-log.mjs';
 import { appendLedger, readQueue as readQueueFile, updateItem as updateQueueItem, writeQueue as writeQueueFile } from './store.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -674,10 +675,13 @@ async function rerunReview(task, check) {
   return true;
 }
 
-async function fixRound(task, { review = null, failed = [], conflict = null }) {
+async function fixRound(task, { review = null, failed = [], conflict = null, checks = null, cwd = AGENTS_REPO }) {
   const round = (task.round ?? 0) + 1;
+  // The failed lines of the red checks' CI log (INV-101); a log gh cannot give does not stop the round.
+  const failedLog = failed.length ? await ciLog({ checks, gh: (args) => gh(args, { cwd }) }) : '';
+  if (failedLog) log(`${task.issue}: CI log attached (${failedLog.length} characters)`);
   // Rounds 1 to 5 are fixes; after the fifth the task goes to Yoan as a БЛОК with the PR link (К5).
-  const step = roundStep({ round, pr: task.pr, mention: await yoanMention(), review, failed, conflict });
+  const step = roundStep({ round, pr: task.pr, mention: await yoanMention(), review, failed, conflict, ciLog: failedLog });
   if (step.action === 'ask') {
     await askYoan(task, { kind: 'rounds', role: 'implementer', body: step.body });
     return;
@@ -798,7 +802,7 @@ async function processReview(task) {
     case 'question':
       return reviewerQuestion(task, d.text, reviewCheck);
     case 'fix':
-      return fixRound(task, { review: d.review ?? null, failed: d.failed ?? [] });
+      return fixRound(task, { review: d.review ?? null, failed: d.failed ?? [], checks, cwd });
     case 'merge':
       // The agents' whole report goes to the PR first (К10).
       await postReport(task);
