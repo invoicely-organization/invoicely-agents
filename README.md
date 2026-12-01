@@ -29,7 +29,7 @@ A task labelled `invoicely-agents` is worked on in this repo, any other in `invo
 
 - State in `~/.invoicely`: `queue.json`, `ledger/runs.jsonl`, `logs/`, `briefs/` (the task text the agents got), `plugin/` (the plugin's own copy at origin/main, because Claude Code refuses edits to a loaded plugin's files). Secrets: `.env` (Linear app), `github-app.pem`, `cache/`, `gh-bot/`.
 - `config.json`: `githubApp` (`appId`, `installationId`, `slug`, `botUserId`), optional `budgetUsd` (the cap per task, default 15) and `nodeBin`.
-- The service: `node factory/factory.mjs service install` (launchd, `com.invoicely.runner`, log in `~/.invoicely/logs/runner.log`). `factory status`, `factory pause [--wait]`, `factory resume`.
+- The service: `node factory/factory.mjs service install` (launchd, `com.invoicely.runner`, log in `~/.invoicely/logs/runner.log`). `factory status`, `factory pause [--wait]`, `factory resume`. `factory knowledge` refreshes the Linear documents in the knowledge folder now (`~/projects/invoicely-knowledge`, outside the repos; the runner does it once an hour and gives every session read access to the folder).
 - The sessions run in Claude Code's sandbox (`factory/sandbox.json`) with no GitHub identity; the runner pushes, opens PRs and merges as `invoicely-agent-bot[bot]`.
 
 ## GitHub

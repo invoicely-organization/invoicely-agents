@@ -4,6 +4,7 @@
     "failIfUnavailable": true,
     "allowUnsandboxedCommands": false,
     "filesystem": {
+      "denyWrite": ["~/projects/invoicely-knowledge"],
       "denyRead": [
         "~/.invoicely",
         "~/.ssh",

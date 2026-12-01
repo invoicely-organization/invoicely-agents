@@ -53,6 +53,7 @@ import {
   ANSWER_ATTEMPTS, answerStep, BOT, debtIssue, noteAnswers, notesBlock, passActions, readThreads, reopenActions, reviewNotes, reviewWarnings, runThreadActions,
   summaryComment, tally,
 } from './review-threads.mjs';
+import { knowledgeSection, knowledgeSyncDue, syncKnowledge } from './knowledge.mjs';
 import { runProcess } from './session-process.mjs';
 import { createSmokeTrigger } from './smoke.mjs';
 import { appendLedger, readQueue as readQueueFile, updateItem as updateQueueItem, writeQueue as writeQueueFile } from './store.mjs';
@@ -71,6 +72,8 @@ const config = {
   budgetUsd: 15, // API dollars a task's sessions may spend; the runner raises it up to 3 times this, then asks Yoan
   nodeBin: '',
   linearTeam: 'INV',
+  // Everything the project knows, for the agents to read (knowledge.mjs); a folder that does not exist is not used.
+  knowledgeDir: path.join(HOME, 'projects', 'invoicely-knowledge'),
   ...readJson(path.join(STATE, 'config.json'), {}),
 };
 // The sandbox of the agent sessions (INV-57): their Bash commands may not read the runner's state, SSH, gh, AWS,
@@ -372,6 +375,23 @@ async function readTaskDocuments(task, text) {
   });
 }
 
+// The knowledge folder when it is there (config.knowledgeDir); null when it is not, and then nothing changes.
+function knowledgeDir() {
+  return config.knowledgeDir && fs.existsSync(config.knowledgeDir) ? config.knowledgeDir : null;
+}
+
+// The Linear documents in the knowledge folder are refreshed once an hour; a Linear that does not answer leaves the
+// last copy in place and is tried again on the next round.
+let knowledgeSyncedAt = 0;
+async function maybeSyncKnowledge(force = false) {
+  const dir = knowledgeDir();
+  if (!dir || (!force && !knowledgeSyncDue({ lastMs: knowledgeSyncedAt, now: Date.now() }))) return null;
+  const count = await syncKnowledge({ linear, dir });
+  knowledgeSyncedAt = Date.now();
+  log(`knowledge: ${count} Linear documents written to ${dir}`);
+  return count;
+}
+
 // One session of a role on the task's copy: a new one with the role's prompt, or the same session resumed with a
 // message. Returns what the session left: its status, its report and what it cost.
 async function runSession(task, role, wt, budget) {
@@ -379,7 +399,8 @@ async function runSession(task, role, wt, budget) {
   const sessions = task.sessions ?? {};
   // The implementer's fix rounds 4 and 5 run on Fable; every other session on its agent file's model (К7).
   const model = sessionModel({ role, round: task.stage === 'fix' ? task.round : 0 });
-  const base = { role, pluginDir: runtime, sandboxFile: SANDBOX, budget, model, tools: [...COMMON_TOOLS, ...(REPO_TOOLS[task.repo] ?? [])] };
+  const knowledge = knowledgeDir();
+  const base = { role, pluginDir: runtime, sandboxFile: SANDBOX, budget, model, tools: [...COMMON_TOOLS, ...(REPO_TOOLS[task.repo] ?? [])], addDirs: knowledge ? [knowledge] : [] };
   let args;
   let id = sessions[role] && sessionExists(wt, sessions[role]) ? sessions[role] : null;
   if (sessions[role] && !id) log(`${task.issue}: ${role} session ${sessions[role]} has no transcript, so a new session starts`);
@@ -407,7 +428,7 @@ async function runSession(task, role, wt, budget) {
     // A frontend or backend task gets its role's rules after the prompt; any other task the prompt as it is (INV-103).
     const prompt = rolePrompt(fillTemplate(fs.readFileSync(path.join(HERE, 'prompts', `${role}.md`), 'utf8'), {
       ISSUE: task.issue, TASK: text, DOCUMENTS: documentsBlock(docs), WT: wt, REPO: task.repo, BRANCH: task.branch, TESTS: testsLine(task),
-    }), task.role ?? null);
+    }), task.role ?? null) + (knowledge ? `\n\n${knowledgeSection(knowledge, task.role ?? null)}` : '');
     const message = task.message && task.message !== CONTINUE ? task.message : '';
     args = sessionArgs({ ...base, prompt: message ? `${prompt}\n\n${message}` : prompt, sessionId: id });
     updateItem(task.issue, { sessions: { ...sessions, [role]: id } });
@@ -1926,6 +1947,11 @@ async function runQueue() {
     if (nextBatch(readQueue(), true).length === 0) {
       updateRunnerCode();
       if (restartSince != null) continue;
+      try {
+        await maybeSyncKnowledge();
+      } catch (error) {
+        log(`knowledge: not refreshed: ${error.message.slice(0, 200)}`);
+      }
       await syncFromLinear();
       await processReviews();
       await maybeCleanup();
@@ -2007,6 +2033,15 @@ async function main() {
     const item = resumeAfterAnswer(last, at >= 0 ? rest[at + 1] : 'опитай пак') ?? last.task;
     writeQueue([item, ...readQueue()]);
     return log(`requeued ${sub} at ${item.stage}`);
+  }
+  if (command === 'knowledge') {
+    // `factory knowledge`: refresh the Linear documents in the knowledge folder now.
+    if (!knowledgeDir()) {
+      console.log(`no knowledge folder at ${config.knowledgeDir}`);
+      return undefined;
+    }
+    console.log(`${await maybeSyncKnowledge(true)} Linear documents written to ${knowledgeDir()}`);
+    return undefined;
   }
   if (command === 'service') return service(sub);
   // Claude in an interactive session writes in Linear as the app, not as Yoan (INV-50).
