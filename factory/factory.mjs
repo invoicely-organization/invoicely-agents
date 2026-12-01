@@ -53,6 +53,7 @@ import {
   ANSWER_ATTEMPTS, answerStep, BOT, debtIssue, noteAnswers, notesBlock, passActions, readThreads, reopenActions, reviewNotes, reviewWarnings, runThreadActions,
   summaryComment, tally,
 } from './review-threads.mjs';
+import { emptyTrash, removeCopy } from './copies.mjs';
 import { knowledgeSection, knowledgeSyncDue, syncKnowledge } from './knowledge.mjs';
 import { runProcess } from './session-process.mjs';
 import { createSmokeTrigger } from './smoke.mjs';
@@ -82,6 +83,7 @@ const SANDBOX = path.join(HERE, 'sandbox.json');
 const QUEUE = path.join(STATE, 'queue.json');
 const LEDGER = path.join(STATE, 'ledger', 'runs.jsonl');
 const PAUSED = path.join(STATE, 'paused');
+const TRASH = path.join(STATE, 'trash'); // removed working copies on their way to deletion (copies.mjs)
 for (const dir of ['locks', 'ledger', 'logs', 'briefs']) fs.mkdirSync(path.join(STATE, dir), { recursive: true });
 
 const MAX_DISPUTES = 2; // times a test goes back to test-author before its decision is final, without Yoan (INV-96 К6)
@@ -1741,7 +1743,8 @@ async function cleanup({ repo, only = null, dryRun = false }) {
     }
   };
   for (const c of plan.removeCopies) {
-    if (tried(c.path, () => git(repo, ['worktree', 'remove', c.path]))) { done.copies += 1; log(`cleanup: removed ${c.path} (${c.why})`); }
+    // Moved aside and deleted in the background: the runner does not wait for node_modules to be deleted (copies.mjs).
+    if (tried(c.path, () => removeCopy({ repo, copyPath: c.path, trashDir: TRASH }))) { done.copies += 1; log(`cleanup: removed ${c.path} (${c.why})`); }
   }
   for (const name of plan.deleteLocal) if (tried(name, () => git(repo, ['branch', '-D', name]))) done.local += 1;
   const slug = plan.deleteRemote.length ? repoSlug(repo) : null;
@@ -1923,6 +1926,7 @@ function restartNow(step) {
 
 async function runQueue() {
   log(`the runner starts; up to ${maxSessionsOf(config)} sessions at once`);
+  emptyTrash(TRASH);
   for (;;) {
     // Yoan's answers on every round, whatever runs: an answered task goes first in the queue (INV-186 К8).
     try {
