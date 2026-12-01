@@ -372,6 +372,68 @@ export function conflictStep({ files, tries, fresh = false, sides = [], pr, ment
   return { action: 'fresh', message: freshConflictMessage(sides) };
 }
 
+// --- A conflict with main in test files (INV-187) ---
+
+// Each kind of conflict in words (Какво правим 3): who deleted the file and who changed it.
+const CONFLICT_WORDS = {
+  UU: 'changed on this branch and changed in main',
+  AA: 'added on this branch and added in main',
+  DU: 'deleted on this branch and changed in main',
+  UD: 'changed on this branch and deleted in main',
+  AU: 'added on this branch, and main has a conflict with it',
+  UA: 'added in main, and this branch has a conflict with it',
+  DD: 'deleted on this branch and deleted in main',
+};
+
+function testConflictSection(d) {
+  const deleted = d.branch === null || d.main === null;
+  return [
+    `### ${d.file}: ${CONFLICT_WORDS[d.kind] ?? 'changed on both sides'}`,
+    d.branch === null ? 'On this branch: the file is deleted.' : `On this branch (git show :2:${d.file}):\n\n\`\`\`\n${side(d.branch)}\n\`\`\``,
+    d.main === null ? 'In main: the file is deleted.' : `In main (git show :3:${d.file}):\n\n\`\`\`\n${side(d.main)}\n\`\`\``,
+    d.mainDiff ? `What main changed (the diff from the merge base to main):\n\n\`\`\`diff\n${side(d.mainDiff)}\n\`\`\`` : 'What main changed: no diff (see main\'s version above).',
+    ...(deleted ? ['Choose one: "stays deleted" (delete the file, and carry main\'s change to where its content went, such as the test that replaced it) or "comes back" (write the file again, with both sides\' changes).'] : []),
+  ].join('\n\n');
+}
+
+// test-author's message for the conflict files it owns (К3, К4): each file in words, both versions and what main
+// changed; no conflict markers, which git left only in the file itself.
+export function testConflictMessage(details) {
+  return [
+    'main moved on and the runner merged it into your branch. git could not merge the files below by itself. They are tests, which the implementer may not write, so they are yours to resolve.',
+    `Files in conflict: ${details.map((d) => d.file).join(', ')}.`,
+    ...details.map(testConflictSection),
+    'Write each file changed on both sides so that both sides\' changes stay, with no conflict marker line (the lines git starts with seven "<", "=" or ">" signs). For a file one side deleted, make the choice above and say it in your summary.',
+    'Change no other file and run no git command: the runner marks the files resolved, gives the implementer the conflicts in its own files, if any, and commits the merge once.',
+    'Run the tests you changed, and end with what you decided for each file (in Bulgarian, at most 5 lines) and RESULT: DONE.',
+  ].join('\n\n');
+}
+
+// Who resolves the conflicts still open (Какво правим 4, К5): test-author first, then the implementer, then nobody and
+// the runner commits the merge. owners: conflictOwners' result.
+export function conflictTurn(owners) {
+  const tests = owners?.['test-author'] ?? [];
+  const code = owners?.implementer ?? [];
+  if (tests.length) return { role: 'test-author', files: tests };
+  if (code.length) return { role: 'implementer', files: code };
+  return { role: null };
+}
+
+// What the runner does with test-author's conflict files still unresolved (К6). tries: the conflict messages
+// test-author already got.
+//   { action: 'retry', message }  test-author again;
+//   { action: 'ask', body }       after 3 tries, a БЛОК for Yoan with the PR link.
+export function testConflictStep({ files, details = [], tries, pr, mention = '' }) {
+  if (tries < MAX_CONFLICT_TRIES) return { action: 'retry', message: testConflictMessage(details) };
+  const lines = [
+    `${mention ? `${mention} ` : ''}**БЛОК: конфликт с main в ${clip(files.join(', '), 400)}.**`,
+    `**Предлагам:** test-author не реши конфликта в тестовете след ${MAX_CONFLICT_TRIES} опита; реши го в PR-а и пиши тук "продължи", или пиши как да се слеят двете страни.`,
+    '**Без отговор:** PR-ът остава отворен и не се слива.',
+    pr ? `PR: ${pr}` : 'Отговори тук с "продължи" или с друго.',
+  ];
+  return { action: 'ask', body: linearText(lines.join('\n')) };
+}
+
 // --- The runner's restart for new code (INV-186) ---
 
 // The longest the runner waits for running sessions before it stops them and restarts (К5).
