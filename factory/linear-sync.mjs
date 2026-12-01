@@ -1,6 +1,8 @@
 // What the runner takes from Linear, as pure functions. A task Yoan moves to Ready is the "go": it goes into the queue
 // as it is (Какво, Как проверявам, Agent notes), unless a task that blocks it is still open. Its labels say the repo
-// (invoicely-agents, otherwise invoicely) and whether it ends with Yoan's check of the UI (UI).
+// (invoicely-agents, otherwise invoicely), whether it ends with Yoan's check of the UI (UI) and its role (frontend,
+// backend; INV-103).
+import { roleOf } from './role-rules.mjs';
 
 // Linear's branch name without the user prefix: "yoansvdimitrov/inv-45-runner-t-vzima" becomes "inv-45-runner-t-vzima".
 export function branchName(issue) {
@@ -51,7 +53,7 @@ export function planFromReady(readyIssues, known) {
       continue;
     }
     add.push({
-      issue: issue.identifier, title: issue.title, repo: taskRepo(issue), ui: needsUiCheck(issue),
+      issue: issue.identifier, title: issue.title, repo: taskRepo(issue), ui: needsUiCheck(issue), role: roleOf(labels(issue)),
       branch: branchName(issue), text: taskText(issue),
     });
   }
