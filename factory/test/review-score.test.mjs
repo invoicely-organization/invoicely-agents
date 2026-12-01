@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { REVIEW_SCORE, countFindings, findingLevel, parseFinding, reviewScore, scoredVerdict, scoreText } from '../review-score.mjs';
+import { DIMENSIONS, REVIEW_SCORE, countFindings, dimensionScores, dimensionTable, findingComment, findingLevel, findingParts, parseFinding, reviewScore, scoredVerdict, scoreText } from '../review-score.mjs';
 import { findingLines, nitsWereSentBack, reviewDecision, reviewMarker, wantsDebtTask } from '../lib.mjs';
 import { reviewWarnings } from '../review-threads.mjs';
 import { inlineComments, reviewBody, reviewerArgs } from '../../scripts/review-pr.mjs';
@@ -144,8 +144,8 @@ test('a critical finding always goes back, however many rounds of nits there wer
 });
 
 test('a finding line is taken apart in one place: word, level, file, line and text', () => {
-  assert.deepEqual(parseFinding('- nit-now apps/web/src/x.tsx:9 – липсва фокус. Fix: добави ring.'), { word: 'nit-now', level: 'nitNow', path: 'apps/web/src/x.tsx', line: 9, text: 'липсва фокус. Fix: добави ring.' });
-  assert.deepEqual(parseFinding('- warning общо за PR-а'), { word: 'warning', level: 'nit', path: null, line: null, text: 'общо за PR-а' });
+  assert.deepEqual(parseFinding('- nit-now apps/web/src/x.tsx:9 – липсва фокус. Fix: добави ring.'), { word: 'nit-now', level: 'nitNow', dimension: null, path: 'apps/web/src/x.tsx', line: 9, text: 'липсва фокус. Fix: добави ring.' });
+  assert.deepEqual(parseFinding('- warning общо за PR-а'), { word: 'warning', level: 'nit', dimension: null, path: null, line: null, text: 'общо за PR-а' });
   assert.equal(parseFinding('- nitpick a.ts:1 - x'), null);
   // "nit-now" as an inline comment is not cut to "nit" with "-now ..." left as the file
   assert.deepEqual(inlineComments('- nit-now a.ts:4 - x', new Map([['a.ts', new Set([4])]])), [{ path: 'a.ts', line: 4, side: 'RIGHT', body: '**nit-now**: x' }]);
@@ -182,4 +182,77 @@ test('the reviewer gets its prompt through stdin: no argument grows with the PR 
   assert.equal(args[0], '-p');
   assert.equal(args[1], '--plugin-dir'); // nothing between -p and the next flag: the prompt is not an argument
   assert.ok(args.every((a) => a.length < 200));
+});
+
+// --- the six dimensions ---
+const DIM_REVIEW = [
+  'Findings',
+  '- critical [security] apps/api/src/a.ts:12 - една кантора чете данните на друга. Rule: RLS.',
+  '- nit-now [design] apps/web/src/x.tsx:4 - бутонът не е от shared/ui.',
+  '- nit [design] apps/web/src/x.tsx:9 - две основни действия на един екран.',
+  '- nit [code-quality] apps/web/src/x.tsx:20 - името data не казва нищо.',
+  '- suggestion [made-up] apps/web/src/x.tsx:31 - може с map.',
+  '- nit apps/web/src/x.tsx:40 - бележка без измерение.',
+].join('\n');
+
+test('the six dimensions are correctness, security, scope, code-quality, test-quality and design', () => {
+  assert.deepEqual([...DIMENSIONS], ['correctness', 'security', 'scope', 'code-quality', 'test-quality', 'design']);
+});
+
+test('a finding names its dimension in square brackets; the level, the place and the text are read as before', () => {
+  assert.deepEqual(parseFinding('- nit-now [design] apps/web/src/x.tsx:4 - бутонът не е от shared/ui.'),
+    { word: 'nit-now', level: 'nitNow', dimension: 'design', path: 'apps/web/src/x.tsx', line: 4, text: 'бутонът не е от shared/ui.' });
+  assert.equal(parseFinding('- nit a.ts:1 - x').dimension, null); // a review written before the dimensions
+  assert.equal(parseFinding('- nit [made-up] a.ts:1 - x').dimension, null);
+  assert.equal(parseFinding('- nit [made-up] a.ts:1 - x').path, 'a.ts');
+  // the dimension changes neither the counts nor the score of the review
+  assert.deepEqual(countFindings(DIM_REVIEW), { critical: 1, nitNow: 1, nit: 3, suggestion: 1 });
+  assert.deepEqual(inlineComments('- critical [security] a.ts:4 - x', new Map([['a.ts', new Set([4])]])), [{ path: 'a.ts', line: 4, side: 'RIGHT', body: '**critical · security**: x' }]);
+});
+
+test('each dimension has its own score: 1 without findings, less by the weights of its own findings', () => {
+  const by = Object.fromEntries(dimensionScores(DIM_REVIEW).map((r) => [r.dimension, r]));
+  assert.equal(by.correctness.score, 1);
+  assert.equal(by.security.score, 0.5);
+  assert.equal(by.design.score, 0.85); // one nit-now and one nit
+  assert.equal(by['code-quality'].score, 0.95);
+  assert.deepEqual(by.design.counts, { critical: 0, nitNow: 1, nit: 1, suggestion: 0 });
+});
+
+test('the review body shows the six dimensions with score and findings under its head line', () => {
+  const s = scoredVerdict({ reviewerVerdict: 'FAIL', text: DIM_REVIEW });
+  const body = reviewBody({ verdict: s.verdict, text: DIM_REVIEW, costUsd: 0.4, sha: 'abc', score: s.score, counts: s.counts });
+  const lines = body.split('\n');
+  assert.match(lines[0], /^## Ревю: FAIL · оценка/);
+  assert.equal(lines[2], '| Измерение | Оценка | Бележки |');
+  assert.ok(body.includes('| Сигурност (security) | 0,50 | 1 critical |'));
+  assert.ok(body.includes('| Дизайн (design) | 0,85 | 1 nit-now, 1 nit |'));
+  assert.ok(body.includes('| Обхват (scope) | 1,00 | няма |'));
+  assert.equal(dimensionTable('Findings\nnone').split('\n').length, 8); // head, rule and the six rows
+  // a review that did not finish has no table
+  assert.ok(!reviewBody({ verdict: 'LIMIT', text: 'x', costUsd: 0, sha: 'abc' }).includes('Измерение'));
+});
+
+test('the reviewer is told the six dimensions, that every finding names one, and that scope is never the list of files', () => {
+  const text = read('agents/reviewer.md');
+  for (const d of DIMENSIONS) assert.match(text, new RegExp(`^- ${d}:`, 'm'));
+  assert.match(text, /- <level> \[<dimension>\] <path>:<line> - /);
+  assert.match(text.split('\n').find((l) => l.startsWith('- scope:')), /Never the list of files the diff touches/);
+});
+
+test('the comment on a line is short and has three parts: the explanation, the fix and the evidence', () => {
+  const line = '- critical [security] apps/api/src/a.ts:12 - една кантора чете фирмите на друга. Fix: добави проверка по workspace_id. Evidence: К4; заявката на ред 12 няма филтър. Owner: implementer.';
+  const found = parseFinding(line);
+  assert.deepEqual(findingParts(found.text), { explanation: 'една кантора чете фирмите на друга.', fix: 'добави проверка по workspace_id.', evidence: 'К4; заявката на ред 12 няма филтър. Owner: implementer.' });
+  assert.equal(findingComment(found), '**critical · security**: една кантора чете фирмите на друга.\n\n**Поправка:** добави проверка по workspace_id.\n\n**Доказателство:** К4; заявката на ред 12 няма филтър. Owner: implementer.');
+  // "Rule:" of older reviews is read as the evidence, in whatever order the parts come
+  assert.deepEqual(findingParts('повтаря formatPeriod. Rule: packages/domain/period/format.ts:8. Fix: ползвай общата.'), { explanation: 'повтаря formatPeriod.', fix: 'ползвай общата.', evidence: 'packages/domain/period/format.ts:8.' });
+  // a finding with the explanation alone is a comment of one line
+  assert.equal(findingComment(parseFinding('- nit a.ts:1 - името data не казва нищо.')), '**nit**: името data не казва нищо.');
+});
+
+test('the reviewer is told to write the explanation, the fix and the evidence, each one short sentence', () => {
+  const text = read('agents/reviewer.md');
+  assert.match(text, /- <level> \[<dimension>\] <path>:<line> - <[^>]+>\. Fix: <[^>]+>\. Evidence: </);
+  assert.match(text, /A finding without evidence is a suggestion/);
 });

@@ -20,7 +20,14 @@ const LEVEL = Object.freeze({
 });
 // "- critical path/file.ts:12 - ..." (the longer word first, so "nit-now" is not read as "nit"). The one pattern of a
 // finding line: the job, the runner and the summary all read findings through parseFinding.
-const FINDING = /^\s*-\s+(critical|blocking|nit-now|nit|warning|suggestion|info)(?![\w-])\s*(.*)$/i;
+const FINDING = /^\s*-\s+(critical|blocking|nit-now|nit|warning|suggestion|info)(?![\w-])\s*(?:\[([a-z-]+)\]\s*)?(.*)$/i;
+
+// The six dimensions of a review (Yoan, 01.12.2026). Every finding names one, in square brackets after its level:
+// "- critical [security] path/file.ts:12 - ...". The body of the review shows a score and the findings per dimension.
+export const DIMENSIONS = Object.freeze(['correctness', 'security', 'scope', 'code-quality', 'test-quality', 'design']);
+const DIMENSION_NAMES = Object.freeze({
+  correctness: 'Вярност', security: 'Сигурност', scope: 'Обхват', 'code-quality': 'Качество на кода', 'test-quality': 'Качество на тестовете', design: 'Дизайн',
+});
 const WHERE = /^([^\s:]+):(\d+)\s+[-–]\s+(.+)$/;
 
 // A finding line taken apart, or null when the line is not a finding: the word as written, its level by today's names
@@ -28,15 +35,44 @@ const WHERE = /^([^\s:]+):(\d+)\s+[-–]\s+(.+)$/;
 export function parseFinding(line) {
   const match = FINDING.exec(line ?? '');
   if (!match) return null;
-  const rest = match[2].trim();
+  const rest = match[3].trim();
   const where = WHERE.exec(rest);
+  const dimension = match[2]?.toLowerCase() ?? null;
   return {
     word: match[1].toLowerCase(),
     level: LEVEL[match[1].toLowerCase()],
+    // null for a finding without a dimension (a review written before them) or with a word that is not one
+    dimension: DIMENSIONS.includes(dimension) ? dimension : null,
     path: where ? where[1] : null,
     line: where ? Number(where[2]) : null,
     text: where ? where[3].trim() : rest,
   };
+}
+
+// The three parts of a finding's text (Yoan, 01.12.2026: "short explanation, fix, evidence"): what is wrong, what has
+// to change, and what proves it (the criterion, the rule, the existing place, a failing input). "Rule:" is the older
+// word for the evidence. The rest of the line (Owner: ...) stays with the part it follows.
+export function findingParts(text) {
+  const parts = { explanation: '', fix: '', evidence: '' };
+  const KEYS = { 'fix:': 'fix', 'evidence:': 'evidence', 'rule:': 'evidence' };
+  let key = 'explanation';
+  for (const piece of String(text ?? '').split(/\s+(?=(?:Fix|Evidence|Rule):)/i)) {
+    const label = /^(Fix|Evidence|Rule):\s*/i.exec(piece);
+    if (label) key = KEYS[label[0].trim().toLowerCase()];
+    const body = (label ? piece.slice(label[0].length) : piece).trim();
+    parts[key] = parts[key] ? `${parts[key]} ${body}` : body;
+  }
+  return parts;
+}
+
+// The comment on the line of a finding: its level and dimension, then the three parts, each on a line of its own.
+export function findingComment(found) {
+  const { explanation, fix, evidence } = findingParts(found.text);
+  return [
+    `**${found.word}${found.dimension ? ` · ${found.dimension}` : ''}**: ${explanation}`,
+    ...(fix ? [`**Поправка:** ${fix}`] : []),
+    ...(evidence ? [`**Доказателство:** ${evidence}`] : []),
+  ].join('\n\n');
 }
 
 // The level of a finding line, or null when the line is not a finding.
@@ -77,6 +113,27 @@ export function scoredVerdict({ reviewerVerdict, text, weights = REVIEW_SCORE, n
 // The criteria the reviewer marked "не": "К3. <criterion> - не - <where>".
 export function unmetCriteria(text) {
   return (text ?? '').split('\n').filter((line) => /^\s*К\d+\..*\s-\s+не\s+-\s/.test(line)).length;
+}
+
+// The findings and the score of each dimension: 1 with no finding, less by the same weights as the whole review. A
+// finding without a dimension is counted in the review's score but in no row.
+export function dimensionScores(text, weights = REVIEW_SCORE) {
+  const rows = Object.fromEntries(DIMENSIONS.map((d) => [d, { critical: 0, nitNow: 0, nit: 0, suggestion: 0 }]));
+  for (const line of (text ?? '').split('\n')) {
+    const found = parseFinding(line);
+    if (found?.dimension) rows[found.dimension][found.level] += 1;
+  }
+  return DIMENSIONS.map((dimension) => ({ dimension, counts: rows[dimension], score: reviewScore(rows[dimension], weights) }));
+}
+
+// The table the review's body shows under its head line, in Bulgarian.
+export function dimensionTable(text, weights = REVIEW_SCORE) {
+  const words = (c) => [[c.critical, 'critical'], [c.nitNow, 'nit-now'], [c.nit, 'nit'], [c.suggestion, 'suggestion']]
+    .filter(([n]) => n > 0).map(([n, word]) => `${n} ${word}`).join(', ') || 'няма';
+  return [
+    '| Измерение | Оценка | Бележки |', '| --- | --- | --- |',
+    ...dimensionScores(text, weights).map((r) => `| ${DIMENSION_NAMES[r.dimension]} (${r.dimension}) | ${scoreText(r.score)} | ${words(r.counts)} |`),
+  ].join('\n');
 }
 
 // "0,92" for texts in Bulgarian.
