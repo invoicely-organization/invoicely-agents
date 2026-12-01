@@ -318,6 +318,10 @@ export function nitsWereSentBack(reviews, headSha, author = 'github-actions[bot]
     .some((m) => m && m.sha !== headSha && m.verdict === 'FAIL' && m.score !== undefined && m.critical === 0);
 }
 
+// Whether the nits left at PASS become a Linear task "Дълг от ревюто". Off unless config.json says debtTasks: true:
+// a task per review's leftovers bred more of the same (01.12.2026: 188 -> 193 -> 197).
+export const wantsDebtTask = (config) => config?.debtTasks === true;
+
 // The review's text for the implementer and for Linear: the body without the marker and the cost line.
 export function reviewText(body) {
   return (body ?? '').replace(/<!--[\s\S]*?-->/g, '').replace(/\n<sub>[^\n]*<\/sub>\s*$/, '').trim();

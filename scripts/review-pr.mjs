@@ -170,8 +170,10 @@ function main([pr, baseSha, headArg]) {
   try {
     earlier = sh('gh', ['api', '--paginate', `repos/${repo}/pulls/${pr}/reviews?per_page=100`, '--jq', '.[] | {user: {login: .user.login}, body}'])
       .split('\n').filter(Boolean).map((line) => JSON.parse(line));
-  } catch {
+  } catch (error) {
+    // Without them a PR with nits goes back every round: the job's summary says why.
     earlier = [];
+    summary(`review: earlier reviews unreadable, nits are judged as on a first review: ${String(error?.message ?? error).split('\n')[0]}`);
   }
   const scored = finished ? scoredVerdict({ reviewerVerdict: said, text, nitsSentBack: nitsWereSentBack(earlier, head) }) : null;
   const verdict = scored?.verdict ?? said;

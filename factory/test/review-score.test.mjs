@@ -5,7 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { REVIEW_SCORE, countFindings, findingLevel, parseFinding, reviewScore, scoredVerdict, scoreText } from '../review-score.mjs';
-import { findingLines, nitsWereSentBack, reviewDecision, reviewMarker } from '../lib.mjs';
+import { findingLines, nitsWereSentBack, reviewDecision, reviewMarker, wantsDebtTask } from '../lib.mjs';
 import { reviewWarnings } from '../review-threads.mjs';
 import { inlineComments, reviewBody } from '../../scripts/review-pr.mjs';
 
@@ -167,4 +167,12 @@ test('the reviewer never blocks for the list of files, the text of a description
   for (const part of [/which files the diff touches/, /the text of the PR description or of a summary/, /the name of a test/, /\.gitleaksignore/]) assert.match(rule, part);
   assert.match(text, /At most 12 findings/);
   assert.match(text, /Do not write a finding again in new words/);
+});
+
+test('the nits left at PASS become a task "Дълг от ревюто" only when config.json says debtTasks: true', () => {
+  assert.equal(wantsDebtTask({ debtTasks: true }), true);
+  assert.equal(wantsDebtTask({ debtTasks: false }), false);
+  assert.equal(wantsDebtTask({}), false);
+  assert.equal(wantsDebtTask(undefined), false);
+  assert.equal(wantsDebtTask({ debtTasks: 'true' }), false); // only the boolean turns it on
 });
