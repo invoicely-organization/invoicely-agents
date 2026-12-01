@@ -25,18 +25,21 @@ export function hasConflictMarkers(text) {
 
 // The agent may not run git add, so a file it resolved stays "unmerged" in the index: the runner stages every unmerged
 // file without markers itself (a file deleted in the copy is staged as deleted) and lists those that still have them.
-export function settleConflicts(wt) {
-  const { resolved, unresolved } = openConflicts(wt);
+// only: the files to look at (INV-187: after test-author's step, its own files only; a "deleted/changed" file of the
+// implementer has no markers, and staged it would count as "comes back" without the implementer's choice).
+export function settleConflicts(wt, only = null) {
+  const { resolved, unresolved } = openConflicts(wt, only);
   for (const file of resolved) git(wt, ['add', '-A', '--', file]);
   return { resolved, unresolved };
 }
 
 // The same split as settleConflicts, without staging anything: for a session that wrote outside its role, whose files
 // the runner must not take as settled (a staged conflict file counts as the runner's in touchedFiles, INV-187).
-export function openConflicts(wt) {
+export function openConflicts(wt, only = null) {
   const resolved = [];
   const unresolved = [];
-  for (const file of unmergedFiles(wt)) {
+  const wanted = only ? new Set(only) : null;
+  for (const file of unmergedFiles(wt).filter((f) => !wanted || wanted.has(f))) {
     const full = path.join(wt, file);
     if (fs.existsSync(full) && hasConflictMarkers(fs.readFileSync(full, 'utf8'))) unresolved.push(file);
     else resolved.push(file);

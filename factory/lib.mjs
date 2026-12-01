@@ -409,6 +409,17 @@ export function testConflictMessage(details) {
   ].join('\n\n');
 }
 
+// For the implementer's turn: its files one side deleted and the other changed, in words with both versions and the
+// choice (Какво правим 3); git left no markers in them. '' when there are none.
+export function deletedConflictNote(details) {
+  const deleted = details.filter((d) => d.branch === null || d.main === null);
+  if (!deleted.length) return '';
+  return [
+    `One side deleted these files and the other changed them; git left no markers in them, so they count as resolved by what you leave in the copy: ${deleted.map((d) => d.file).join(', ')}.`,
+    ...deleted.map(testConflictSection),
+  ].join('\n\n');
+}
+
 // Who resolves the conflicts still open (Какво правим 4, К5): test-author first, then the implementer, then nobody and
 // the runner commits the merge. owners: conflictOwners' result.
 export function conflictTurn(owners) {

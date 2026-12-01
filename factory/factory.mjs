@@ -41,7 +41,7 @@ import { linearClient, mention } from './linear.mjs';
 import { allPages, answerAfter, planFromReady } from './linear-sync.mjs';
 import { boundsFindings, outOfBounds, prRoleSection, roleGate, rolePrompt } from './role-rules.mjs';
 import {
-  ANSWER_POLL_MS, answerFirst, blockBody, budgetAnswer, budgetStep, conflictStep, conflictTurn, freshConflictMessage, guardMessage, interruptedItem, RESTART_WAIT_MS, restartStep, classify, entryCosts, fillTemplate, findingLines, isReviewCheck, LINEAR_COMMENT_LIMIT, limitWaitEntry, linearText,
+  ANSWER_POLL_MS, answerFirst, blockBody, budgetAnswer, budgetStep, conflictStep, conflictTurn, deletedConflictNote, freshConflictMessage, guardMessage, interruptedItem, RESTART_WAIT_MS, restartStep, classify, entryCosts, fillTemplate, findingLines, isReviewCheck, LINEAR_COMMENT_LIMIT, limitWaitEntry, linearText,
   MAX_CONFLICT_TRIES, maxSessionsOf, mergedStep, minutesBetween, newQueueEntry, parseOutcome, parseResult, prReportBody, questionStep, retryAt, reviewDecision,
   reviewQuestionStep, reviewStuckStep, reviewText, roundStep, runnableBatch, servicePlist, sessionArgs, sessionModel, sessionsLine, statusAction,
   statusLines, stoppedTaskPlan, summaryBody, taskCost, testConflictStep, transcriptFile,
@@ -548,9 +548,13 @@ async function stepTests(task) {
   // committed until every conflict is resolved (К5: one merge commit).
   // A session that wrote outside its role gets nothing staged: its files stay its own on the next try.
   if (violations.length) return guardFailed(task, 'test-author', violations);
+  // Only test-author's own conflict files are staged; the implementer's stay unmerged for its turn (Какво правим 4),
+  // also a "deleted/changed" one, which has no markers and would otherwise count as "comes back".
   const merging = mergeInProgress(wt);
-  const { unresolved } = merging ? settleConflicts(wt) : { unresolved: [] };
-  if (merging) return testConflictsLeft(task, wt, unresolved);
+  if (merging) {
+    settleConflicts(wt, conflictOwners(unmergedFiles(wt), guardPolicy())['test-author']);
+    return testConflictsLeft(task, wt, unmergedFiles(wt));
+  }
   const dispute = task.stage === 'tests-fix';
   // Committed here and pushed with the code: a PR never shows the implementer's work half done.
   const changed = await commitAll(wt, dispute ? `${task.issue}: tests, after the implementer's report` : `${task.issue}: tests from the task's criteria`);
@@ -678,9 +682,12 @@ async function routeConflicts(task, wt, files) {
   }
   updateItem(task.issue, { testConflictTries: undefined, guardRetry: undefined });
   if (turn.role === 'implementer') {
-    if (!task.freshConflict) return fixRound(task, { conflict: turn.files });
+    // A "deleted/changed" file has no markers: the implementer gets it in words and chooses (Какво правим 3).
+    const note = deletedConflictNote(conflictDetails(wt, turn.files));
+    if (!task.freshConflict) return fixRound(task, { conflict: turn.files, note });
+    const fresh = freshConflictMessage(conflictSides(wt, turn.files));
     updateItem(task.issue, {
-      stage: 'fix', message: freshConflictMessage(conflictSides(wt, turn.files)), freshConflict: true, conflictTries: undefined, resumeNow: true,
+      stage: 'fix', message: note ? `${fresh}\n\n${note}` : fresh, freshConflict: true, conflictTries: undefined, resumeNow: true,
       sessions: { ...(task.sessions ?? {}), implementer: undefined },
     });
     log(`${task.issue}: a new implementer session gets both sides of ${turn.files.join(', ')}`);
@@ -818,7 +825,7 @@ async function rerunReview(task, check) {
   return true;
 }
 
-async function fixRound(task, { review = null, failed = [], conflict = null, checks = null, cwd = AGENTS_REPO }) {
+async function fixRound(task, { review = null, failed = [], conflict = null, checks = null, cwd = AGENTS_REPO, note = '' }) {
   const round = (task.round ?? 0) + 1;
   // The failed lines of the red checks' CI log (INV-101); a log gh cannot give does not stop the round.
   const failedLog = failed.length ? await ciLog({ checks, gh: (args) => gh(args, { cwd }) }) : '';
@@ -829,7 +836,7 @@ async function fixRound(task, { review = null, failed = [], conflict = null, che
     await askYoan(task, { kind: 'rounds', role: 'implementer', body: step.body });
     return;
   }
-  updateItem(task.issue, { stage: 'fix', round, message: step.message, reviewReruns: undefined, waitUntil: undefined, limitWaits: undefined });
+  updateItem(task.issue, { stage: 'fix', round, message: note ? `${step.message}\n\n${note}` : step.message, reviewReruns: undefined, waitUntil: undefined, limitWaits: undefined });
   log(`${task.issue}: fix round ${round}${review ? ' (review)' : ''}${failed.length ? ` (${failed.join(', ')})` : ''}${conflict ? ' (conflict with main)' : ''}`);
 }
 
