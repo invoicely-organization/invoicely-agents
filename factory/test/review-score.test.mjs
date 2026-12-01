@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { REVIEW_SCORE, countFindings, findingLevel, parseFinding, reviewScore, scoredVerdict, scoreText } from '../review-score.mjs';
 import { findingLines, nitsWereSentBack, reviewDecision, reviewMarker, wantsDebtTask } from '../lib.mjs';
 import { reviewWarnings } from '../review-threads.mjs';
-import { inlineComments, reviewBody } from '../../scripts/review-pr.mjs';
+import { inlineComments, reviewBody, reviewerArgs } from '../../scripts/review-pr.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const read = (file) => fs.readFileSync(path.join(ROOT, file), 'utf8');
@@ -175,4 +175,11 @@ test('the nits left at PASS become a task "Дълг от ревюто" only when
   assert.equal(wantsDebtTask({}), false);
   assert.equal(wantsDebtTask(undefined), false);
   assert.equal(wantsDebtTask({ debtTasks: 'true' }), false); // only the boolean turns it on
+});
+
+test('the reviewer gets its prompt through stdin: no argument grows with the PR description', () => {
+  const args = reviewerArgs({ agents: '/a', checkout: '/c', budget: '3' });
+  assert.equal(args[0], '-p');
+  assert.equal(args[1], '--plugin-dir'); // nothing between -p and the next flag: the prompt is not an argument
+  assert.ok(args.every((a) => a.length < 200));
 });
