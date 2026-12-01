@@ -40,7 +40,7 @@ export function fillTemplate(template, vars) {
 // `sessionId` up front. --setting-sources project,local keeps Yoan's ~/.claude/settings.json out of the session: its
 // Read denies (node_modules, lockfiles) would otherwise become sandbox read denies and stop `pnpm install` (INV-70).
 // model, when set, overrides the model of the agent file (INV-97 К7).
-export function sessionArgs({ role, prompt, pluginDir, sandboxFile, resume, sessionId, budget, tools = [], model = null }) {
+export function sessionArgs({ role, prompt, pluginDir, sandboxFile, resume, sessionId, budget, tools = [], model = null, addDirs = [] }) {
   const start = resume ? ['--resume', resume] : sessionId ? ['--session-id', sessionId] : [];
   return [
     '-p', prompt, ...start,
@@ -49,6 +49,8 @@ export function sessionArgs({ role, prompt, pluginDir, sandboxFile, resume, sess
     '--permission-mode', 'acceptEdits', '--output-format', 'json',
     ...(budget == null ? [] : ['--max-budget-usd', String(budget)]),
     ...(tools.length ? ['--allowedTools', ...tools] : []),
+    // Folders outside the task's copy that the session may read (the knowledge folder, knowledge.mjs).
+    ...addDirs.flatMap((dir) => ['--add-dir', dir]),
   ];
 }
 
