@@ -85,7 +85,8 @@ for (const repo of REPOS) {
 test('К1: WebFetch and WebSearch are in COMMON_TOOLS, bare, without a list of allowed sites', () => {
   const common = constLiteral('COMMON_TOOLS', '[', ']');
   for (const tool of WEB_TOOLS) assert.ok(common.includes(tool), `К1 / Agent notes: COMMON_TOOLS has '${tool}'`);
-  assert.deepEqual(common.filter((t) => /^Web(Fetch|Search)\(/.test(t)), [], 'Agent notes: "няма списък с разрешени сайтове"');
+  // spread into this realm's Array: the literal comes from vm, whose Array.prototype deepStrictEqual sees as different
+  assert.deepEqual([...common.filter((t) => /^Web(Fetch|Search)\(/.test(t))], [], 'Agent notes: "няма списък с разрешени сайтове"');
 });
 
 test('К1: runSession passes COMMON_TOOLS and the repo tools to every session', () => {
