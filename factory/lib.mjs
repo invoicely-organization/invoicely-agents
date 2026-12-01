@@ -195,8 +195,8 @@ export function questionStep({ report, asked = 0, mention = '', sources = '', pr
 export const MAX_ROUNDS = 5;
 
 // What the runner does when a PR is not PASS with green CI. round: the fix round about to start.
-export function roundStep({ round, pr, mention = '', review = null, failed = [], conflict = null }) {
-  if (round <= MAX_ROUNDS) return { action: 'fix', message: fixMessage({ round, maxRounds: MAX_ROUNDS, review, failed, conflict }) };
+export function roundStep({ round, pr, mention = '', review = null, failed = [], conflict = null, ciLog = '' }) {
+  if (round <= MAX_ROUNDS) return { action: 'fix', message: fixMessage({ round, maxRounds: MAX_ROUNDS, review, failed, conflict, ciLog }) };
   return {
     action: 'ask',
     body: blockBody({
@@ -293,11 +293,12 @@ export function findingLines(text) {
 }
 
 // What the implementer gets in a fix round: the review's findings, the red checks, or a conflict with main.
-export function fixMessage({ round, maxRounds, review, failed = [], conflict = null }) {
+export function fixMessage({ round, maxRounds, review, failed = [], conflict = null, ciLog = '' }) {
   return [
     `Fix round ${round} of ${maxRounds} on your PR.`,
     ...(review ? [`The reviewer did not pass it. Its review:\n\n${review}`] : []),
-    ...(failed.length ? [`These CI checks failed: ${failed.join(', ')}. Run the same checks here to see why.`] : []),
+    ...(failed.length && ciLog ? [`These CI checks failed: ${failed.join(', ')}. The failed lines of their CI log:\n\n${ciLog}`] : []),
+    ...(failed.length && !ciLog ? [`These CI checks failed: ${failed.join(', ')}. Run the same checks here to see why.`] : []),
     ...(conflict ? [`main moved on and the PR conflicts with it. The runner started the merge of main into your branch; git left conflict markers in: ${conflict.join(', ')}. Resolve them so that both sides' changes stay, and run the tests. Do not run git commands yourself: the runner commits the merge.`] : []),
     'Fix every blocking and critical finding and every failed check, in this worktree, under the same rules as before: do not change the tests. If a finding says a test is wrong, or you think so, end with RESULT: TEST_WRONG and the reason. If a finding needs a decision, decide it from the task, its documents, the law (lex.bg) and НАП (nra.bg) and say so in your summary; only a critical question none of them settles ends with a "БЛОК:" line and RESULT: QUESTION.',
     'Do not commit or push: the runner does that. End with what you changed (in Bulgarian, at most 5 lines) and RESULT: DONE.',
