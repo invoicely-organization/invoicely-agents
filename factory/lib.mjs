@@ -1,3 +1,4 @@
+import { findingLevel } from './review-score.mjs';
 // Pure helpers for the runner, kept apart so they can be tested without Claude, git or GitHub.
 
 // --- Sessions ---
@@ -291,7 +292,11 @@ export function reviewMarker(body) {
   if (!match) return null;
   const fields = Object.fromEntries(match[1].split(/\s+/).map((pair) => pair.split('=')).filter((p) => p.length === 2));
   if (!fields.verdict) return null;
-  return { verdict: fields.verdict, sha: fields.sha ?? null, costUsd: Number(fields.cost) || 0 };
+  // score and the counts come with reviews written since 01.12.2026 (factory/review-score.mjs); older ones have none.
+  const base = { verdict: fields.verdict, sha: fields.sha ?? null, costUsd: Number(fields.cost) || 0 };
+  if (fields.score === undefined) return base;
+  const num = (key) => Number(fields[key]) || 0;
+  return { ...base, score: Number(fields.score), critical: num('critical'), nitNow: num('nitnow'), nit: num('nit'), suggestion: num('suggestion') };
 }
 
 // The review of the PR's head: the newest one by the review job whose marker names that commit. Anyone may comment
@@ -311,7 +316,7 @@ export function reviewText(body) {
 
 // The finding lines of a review ("- critical path:12 - ..."), for the summary in Linear.
 export function findingLines(text) {
-  return (text ?? '').split('\n').map((l) => l.trim()).filter((l) => /^- (blocking|critical|warning|info)\b/i.test(l));
+  return (text ?? '').split('\n').map((l) => l.trim()).filter((l) => findingLevel(l) !== null);
 }
 
 // What the implementer gets in a fix round: the review's findings, the red checks, or a conflict with main.
@@ -322,7 +327,7 @@ export function fixMessage({ round, maxRounds, review, failed = [], conflict = n
     ...(failed.length && ciLog ? [`These CI checks failed: ${failed.join(', ')}. The failed lines of their CI log:\n\n${ciLog}`] : []),
     ...(failed.length && !ciLog ? [`These CI checks failed: ${failed.join(', ')}. Run the same checks here to see why.`] : []),
     ...(conflict ? [`main moved on and the PR conflicts with it. The runner started the merge of main into your branch; git left conflict markers in: ${conflict.join(', ')}. Resolve them so that both sides' changes stay, and run the tests. Do not run git commands yourself: the runner commits the merge.`] : []),
-    'Fix every blocking and critical finding and every failed check, in this worktree, under the same rules as before: do not change the tests. If a finding says a test is wrong, or you think so, end with RESULT: TEST_WRONG and the reason. If a finding needs a decision, decide it from the task, its documents, the law (lex.bg) and НАП (nra.bg) and say so in your summary; only a critical question none of them settles ends with a "БЛОК:" line and RESULT: QUESTION.',
+    'Fix every critical finding, every nit marked nit-now and every failed check; a plain nit you fix when it is quick, a suggestion is yours to take or leave. Do it in this worktree, under the same rules as before: do not change the tests. If a finding says a test is wrong, or you think so, end with RESULT: TEST_WRONG and the reason. If a finding needs a decision, decide it from the task, its documents, the law (lex.bg) and НАП (nra.bg) and say so in your summary; only a critical question none of them settles ends with a "БЛОК:" line and RESULT: QUESTION.',
     'Do not commit or push: the runner does that. End with what you changed (in Bulgarian, at most 5 lines) and RESULT: DONE.',
   ].join('\n\n');
 }
@@ -540,7 +545,12 @@ export function reviewDecision({ task, view, checks, reviews, now = Date.now(), 
   if (verdict === 'ERROR') return rerunOnce('ревюто не завърши');
   const text = reviewText(review.body);
   if (verdict === 'QUESTION') return { action: 'question', text, reviewEntry: review };
-  if (verdict !== 'PASS') return { action: 'fix', review: text, failed: failedChecks(checks), reviewEntry: review };
+  // Nits alone send a PR back once: a second review whose only findings are nits is accepted with them (they stay
+  // written in the PR). A critical finding always goes back.
+  const nitsOnly = verdict === 'FAIL' && review.marker.critical === 0;
+  if (verdict !== 'PASS' && !(nitsOnly && (task.nitRounds ?? 0) >= 1)) {
+    return { action: 'fix', review: text, failed: failedChecks(checks), reviewEntry: review, nitsOnly };
+  }
   const ci = checksVerdict(checks, { emptyIs: 'pass' });
   if (ci === 'pending') return late ? { action: 'ask', why: 'CI не свърши', reviewEntry: review } : { action: 'wait', reviewEntry: review };
   if (ci === 'fail') return { action: 'fix', failed: failedChecks(checks), reviewEntry: review };

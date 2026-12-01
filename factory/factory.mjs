@@ -869,12 +869,14 @@ async function closeReview(task, d, number) {
     const tools = threadTools(task, number);
     const threads = await readThreads(tools);
     const warnings = reviewWarnings(reviewText(d.reviewEntry?.body));
-    const debt = task.debtIssue ?? (await createDebtIssue(task, warnings));
+    // A task per review's leftover nits bred more of the same (01.12.2026: 188 -> 193 -> 197): off unless config.json
+    // says debtTasks: true. The nits stay written in the PR and are counted in the summary.
+    const debt = task.debtIssue ?? (config.debtTasks === true ? await createDebtIssue(task, warnings) : null);
     const counts = tally({ threads, bot: botLogin() });
     const rounds = readLedger().filter((e) => e.issue === task.issue && e.status === 'review' && (!task.since || Date.parse(e.ended) >= Date.parse(task.since))).length;
     const summary = summaryComment({
       rounds: Math.max(rounds, 1), fixed: counts.fixed + (task.textTally?.fixed ?? 0), rejected: counts.rejected + (task.textTally?.rejected ?? 0),
-      warnings: warnings.length, debt,
+      warnings: warnings.length, debt, score: d.reviewEntry?.marker?.score ?? null,
     });
     await runThreadActions({ ...tools, actions: passActions({ threads, summary }) });
     updateItem(task.issue, { passSummarySha: d.sha });
@@ -1112,7 +1114,10 @@ async function processReview(task) {
         log(step.line);
         return undefined;
       }
-      return fixRound(task, { review: d.review ?? null, failed, checks, cwd });
+      const out = await fixRound(task, { review: d.review ?? null, failed, checks, cwd });
+      // A review with nits only sends the PR back once (reviewDecision reads nitRounds).
+      if (d.nitsOnly) updateItem(task.issue, { nitRounds: (task.nitRounds ?? 0) + 1 });
+      return out;
     }
     case 'merge':
       // The agents' whole report goes to the PR first (К10).

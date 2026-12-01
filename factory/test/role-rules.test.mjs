@@ -243,12 +243,14 @@ test('К5: the review gets the violations of outOfBounds', () => {
 // --- К6 ---
 
 for (const role of ['frontend', 'backend']) {
-  test(`К6: a ${role} PR that changes packages/shared/ gets "договорът се сменя само в задача за договор"`, () => {
+  // Since 01.12.2026 a change of the contract in an api or ui task is a nit to look at, not a critical finding.
+  test(`К6: a ${role} PR that changes packages/shared/ gets a nit about the contract`, () => {
     const v = outOfBounds(role, ['packages/shared/src/documents/document.schema.ts']);
     assert.equal(v.length, 1); // К6
     assert.equal(v[0].file, 'packages/shared/src/documents/document.schema.ts'); // К6
-    assert.equal(v[0].severity, 'critical'); // Какво правим 3
-    assert.match(msgOf(v[0]), /договорът се сменя само в задача за договор/); // К6: the text, literally
+    assert.equal(v[0].severity, 'nit');
+    assert.match(msgOf(v[0]), /договорът е сменен извън задача за договор/);
+    assert.match(msgOf(v[0]), /pnpm contract:build/);
   });
 }
 

@@ -321,9 +321,11 @@ test('К6: without warnings no task is created', () => {
 
 // --- К7: the summary is the bot's last comment ----------------------------------------------------------------------------
 
-test('К7: the summary reads "Ревю: N кръга. Бележки: X поправени, Y отхвърлени с причина, Z предупреждения в <INV-yy>. Слива: invoicely-agent-bot."', () => {
+test('К7: the summary reads "Ревю: N кръга. Бележки: X поправени, Y отхвърлени с причина, Z дребни (nit) в <INV-yy>. Слива: invoicely-agent-bot."', () => {
   assert.equal(summaryComment({ rounds: 3, fixed: 9, rejected: 2, warnings: 2, debt: 'INV-110' }),
-    'Ревю: 3 кръга. Бележки: 9 поправени, 2 отхвърлени с причина, 2 предупреждения в INV-110. Слива: invoicely-agent-bot.'); // К7, "Какво правим" т. 5
+    'Ревю: 3 кръга. Бележки: 9 поправени, 2 отхвърлени с причина, 2 дребни (nit) в INV-110. Слива: invoicely-agent-bot.');
+  assert.equal(summaryComment({ rounds: 1, fixed: 0, rejected: 0, warnings: 3, score: 0.85 }),
+    'Ревю: оценка 0,85, 1 кръга. Бележки: 0 поправени, 0 отхвърлени с причина, 3 дребни (nit). Слива: invoicely-agent-bot.'); // К7, "Какво правим" т. 5
 });
 
 test('К7: the numbers come from the threads, and the summary is the last comment the bot writes before the merge', async () => {
