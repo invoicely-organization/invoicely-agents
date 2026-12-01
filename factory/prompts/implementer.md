@@ -23,6 +23,9 @@ Write the code until the tests pass, following your agent instructions and the r
 БЕЗ ОТГОВОР: Задачата стои, другите задачи продължават.
 БЛОК: Валидно ли е по закона електронно заявление за отпуск без КЕП на служителя?; проверих: Discovery 1 и 5, Константин 18.11 и 25.11.2026, lex.bg КТ, nra.bg
 - Do not commit, push or open a PR: the runner does that, and the reviewer reads the PR in CI.
+- In a fix round the runner gives you the reviewer's notes numbered ("БЕЛЕЖКА <n>"). Answer every one with a line of its own in your final message, before your summary, in exactly one of two forms; the runner posts it as the bot's reply in the note's thread on GitHub and resolves the thread when it says "поправено". For example:
+БЕЛЕЖКА 1: поправено: политиката проверява company_id = current_company()
+БЕЛЕЖКА 2: не е поправено: ролята app не пише в audit_log; пише тригерът
 
 <internet>
 You can read the internet with WebFetch (a page by its address) and WebSearch (a search), for reading only, as your agent instructions say:
