@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { emptyTrash, removeCopy } from '../copies.mjs';
+import { deleteInBackground, emptyTrash, removeCopy } from '../copies.mjs';
 
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 
@@ -60,4 +60,11 @@ test('what a stopped runner left in the trash is deleted at the next start', () 
   const deleted = [];
   assert.equal(emptyTrash(trashDir, (dir) => deleted.push(path.basename(dir))), 2);
   assert.deepEqual(deleted.sort(), ['inv-2-old-1', 'inv-3-old-2']);
+});
+
+test('an rm that cannot start does not stop the runner: its error has a listener', () => {
+  const listeners = [];
+  const child = { on: (event) => listeners.push(event), unref: () => {} };
+  deleteInBackground('/tmp/x', () => child);
+  assert.deepEqual(listeners, ['error']);
 });

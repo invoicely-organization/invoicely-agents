@@ -1926,7 +1926,11 @@ function restartNow(step) {
 
 async function runQueue() {
   log(`the runner starts; up to ${maxSessionsOf(config)} sessions at once`);
-  emptyTrash(TRASH);
+  try {
+    emptyTrash(TRASH);
+  } catch (error) {
+    log(`cleanup: the trash was not emptied: ${error.message.split('\n')[0]}`);
+  }
   for (;;) {
     // Yoan's answers on every round, whatever runs: an answered task goes first in the queue (INV-186 К8).
     try {

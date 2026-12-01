@@ -11,6 +11,8 @@ const git = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8', st
 // Deletes a folder in the background; the runner does not wait for it and does not die with it.
 export function deleteInBackground(dir, spawnImpl = spawn) {
   const child = spawnImpl('rm', ['-rf', dir], { detached: true, stdio: 'ignore' });
+  // An rm that cannot start (EAGAIN) must not stop the runner: the folder stays in the trash for the next start.
+  child.on?.('error', () => {});
   child.unref?.();
 }
 
