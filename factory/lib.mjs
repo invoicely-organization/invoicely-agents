@@ -50,7 +50,10 @@ export function sessionArgs({ role, prompt, pluginDir, sandboxFile, resume, sess
     ...(budget == null ? [] : ['--max-budget-usd', String(budget)]),
     ...(tools.length ? ['--allowedTools', ...tools] : []),
     // Folders outside the task's copy that the session may read (the knowledge folder, knowledge.mjs).
+    // They are for reading only: Edit and Write are refused there by rule, not by the prompt's word alone (Bash is
+    // kept out by sandbox.json's denyWrite).
     ...addDirs.flatMap((dir) => ['--add-dir', dir]),
+    ...(addDirs.length ? ['--disallowedTools', ...addDirs.flatMap((dir) => [`Edit(/${dir}/**)`, `Write(/${dir}/**)`])] : []),
   ];
 }
 

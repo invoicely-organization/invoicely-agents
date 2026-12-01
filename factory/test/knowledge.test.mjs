@@ -59,6 +59,17 @@ test('a sync writes every page of documents as Yoan, removes the copy of a docum
   assert.equal(fs.readFileSync(path.join(dir, 'README.md'), 'utf8'), 'readme');
 });
 
+test('two documents with the same title in one project keep a file each', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'knowledge-'));
+  const nodes = [doc({ title: 'Бележки', content: 'първи', slugId: 'aaa111' }), doc({ title: 'Бележки', content: 'втори', slugId: 'bbb222' })];
+  const linear = async () => ({ documents: { pageInfo: { hasNextPage: false }, nodes } });
+  assert.equal(await syncKnowledge({ linear, dir }), 2);
+  const folder = path.join(dir, 'linear', 'Discovery');
+  assert.deepEqual(fs.readdirSync(folder).sort(), ['Бележки (bbb222).md', 'Бележки.md']);
+  assert.match(fs.readFileSync(path.join(folder, 'Бележки.md'), 'utf8'), /първи/);
+  assert.match(fs.readFileSync(path.join(folder, 'Бележки (bbb222).md'), 'utf8'), /втори/);
+});
+
 test('a Linear that gives nothing leaves the last copy in place', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'knowledge-'));
   fs.mkdirSync(path.join(dir, 'linear', 'Discovery'), { recursive: true });
@@ -90,4 +101,8 @@ test('a session may read the folders it is given with --add-dir, and gets none w
   const args = sessionArgs({ ...base, addDirs: ['/Users/x/projects/invoicely-knowledge'] });
   assert.equal(args[args.indexOf('--add-dir') + 1], '/Users/x/projects/invoicely-knowledge');
   assert.ok(!sessionArgs(base).includes('--add-dir'));
+  // read only: Edit and Write are refused in the folder by rule
+  const denied = args.slice(args.indexOf('--disallowedTools') + 1);
+  assert.deepEqual(denied, ['Edit(//Users/x/projects/invoicely-knowledge/**)', 'Write(//Users/x/projects/invoicely-knowledge/**)']);
+  assert.ok(!sessionArgs(base).includes('--disallowedTools'));
 });

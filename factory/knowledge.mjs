@@ -12,7 +12,7 @@ export const KNOWLEDGE_SYNC_MS = 60 * 60 * 1000;
 const DOCUMENTS_QUERY = `query($after: String) {
   documents(first: 50, after: $after) {
     pageInfo { hasNextPage endCursor }
-    nodes { title url updatedAt content project { name } initiative { name } issue { identifier } }
+    nodes { title url slugId updatedAt content project { name } initiative { name } issue { identifier } }
   }
 }`;
 
@@ -50,7 +50,9 @@ export async function syncKnowledge({ linear, dir, fsImpl = fs }) {
   const root = path.join(dir, 'linear');
   const written = new Set();
   for (const doc of docs) {
-    const file = path.join(dir, knowledgePath(doc));
+    // Two documents with one title in one project keep a file each: the later ones carry their Linear id in the name.
+    let file = path.join(dir, knowledgePath(doc));
+    if (written.has(file)) file = file.replace(/\.md$/, ` (${safeName(doc.slugId ?? written.size)}).md`);
     fsImpl.mkdirSync(path.dirname(file), { recursive: true });
     fsImpl.writeFileSync(file, knowledgeFileText(doc));
     written.add(file);
