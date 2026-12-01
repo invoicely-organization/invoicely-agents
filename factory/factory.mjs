@@ -45,14 +45,15 @@ import { boundsFindings, outOfBounds, prRoleSection, roleGate, rolePrompt } from
 import {
   ANSWER_POLL_MS, answerFirst, blockBody, budgetAnswer, budgetStep, conflictStep, conflictTurn, deletedConflictNote, freshConflictMessage, guardMessage, interruptedItem, RESTART_WAIT_MS, restartStep, classify, entryCosts, fillTemplate, findingLines, isReviewCheck, LINEAR_COMMENT_LIMIT, limitWaitEntry, linearText,
   MAX_CONFLICT_TRIES, maxSessionsOf, mergedStep, minutesBetween, newQueueEntry, parseOutcome, parseResult, prReportBody, questionStep, redCiStep, replaceDoneSection, retryAt, reviewDecision,
-  reviewQuestionStep, reviewStuckStep, reviewText, roundStep, runnableBatch, servicePlist, sessionArgs, sessionModel, sessionsLine, statusAction,
-  statusLines, stoppedTaskPlan, summaryBody, taskCost, testConflictStep, transcriptFile,
+  reviewQuestionStep, reviewStuckStep, reviewText, roundStep, runnableBatch, servicePlist, sessionArgs, sessionFiles, sessionModel, sessionsLine, statusAction,
+  statusLines, stoppedTaskPlan, summaryBody, taskCost, testConflictStep, transcriptFile, unreadableResult,
 } from './lib.mjs';
 import { ciLog } from './ci-log.mjs';
 import {
   ANSWER_ATTEMPTS, answerStep, BOT, debtIssue, noteAnswers, notesBlock, passActions, readThreads, reopenActions, reviewNotes, reviewWarnings, runThreadActions,
   summaryComment, tally,
 } from './review-threads.mjs';
+import { runProcess } from './session-process.mjs';
 import { createSmokeTrigger } from './smoke.mjs';
 import { appendLedger, readQueue as readQueueFile, updateItem as updateQueueItem, writeQueue as writeQueueFile } from './store.mjs';
 
@@ -312,38 +313,29 @@ const SESSION_PATH = (base) => [config.nodeBin, path.join(HOME, '.local', 'bin')
 // The claude processes that run now and the copy each runs in, so that a restart for new code can stop them (INV-186 К5).
 const sessionChildren = new Map();
 
-function runClaude(args, cwd, logFile, role, onStart = () => {}) {
-  return new Promise((resolve) => {
-    const env = { ...process.env };
-    env.PATH = SESSION_PATH(env.PATH);
-    // The session works without any GitHub identity: the runner pushes and opens the PR.
-    for (const key of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN']) delete env[key];
-    // The role guard reads the role from here, for the whole session and its subagents.
-    env.INVOICELY_ROLE = role;
-    // A headless session ends with its last turn: an agent left running in the background would be lost with it.
-    env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = '1';
-    // Marks the agent's session: the runner's own CLI refuses to run inside it (see main).
-    env.INVOICELY_AGENT_SESSION = '1';
-    const child = spawn('claude', args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
-    sessionChildren.set(child, cwd);
-    let stdout = '';
-    let done = false;
-    const finish = (result) => {
-      if (done) return;
-      done = true;
-      sessionChildren.delete(child);
-      out.end();
-      resolve(result);
-    };
-    child.on('spawn', onStart);
-    const out = fs.createWriteStream(logFile, { flags: 'a' });
-    child.stdout.on('data', (chunk) => { stdout += chunk; out.write(chunk); });
-    child.stderr.on('data', (chunk) => out.write(chunk));
-    // claude not found or not startable: the step failed to start, the runner itself goes on (25.11: ENOENT under
-    // launchd crashed the runner every minute).
-    child.on('error', (error) => finish({ code: null, stdout, spawnError: error }));
-    child.on('close', (code) => finish({ code, stdout }));
-  });
+// stdout goes to resultFile and stderr to logFile, as files the child writes itself, not through a pipe (INV-195).
+async function runClaude(args, cwd, { resultFile, logFile }, role, onStart = () => {}) {
+  const env = { ...process.env };
+  env.PATH = SESSION_PATH(env.PATH);
+  // The session works without any GitHub identity: the runner pushes and opens the PR.
+  for (const key of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN']) delete env[key];
+  // The role guard reads the role from here, for the whole session and its subagents.
+  env.INVOICELY_ROLE = role;
+  // A headless session ends with its last turn: an agent left running in the background would be lost with it.
+  env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = '1';
+  // Marks the agent's session: the runner's own CLI refuses to run inside it (see main).
+  env.INVOICELY_AGENT_SESSION = '1';
+  // claude not found or not startable: runProcess resolves with spawnError, the step failed to start and the runner
+  // itself goes on (25.11: ENOENT under launchd crashed the runner every minute).
+  let child = null;
+  try {
+    return await runProcess({
+      command: 'claude', args, cwd, env, resultFile, logFile,
+      onStart: (started) => { child = started; sessionChildren.set(child, cwd); onStart(); },
+    });
+  } finally {
+    if (child) sessionChildren.delete(child);
+  }
 }
 
 // The model in the agent file's front matter (agents/<role>.md in the plugin's copy), for the ledger.
@@ -420,15 +412,30 @@ async function runSession(task, role, wt, budget) {
     args = sessionArgs({ ...base, prompt: message ? `${prompt}\n\n${message}` : prompt, sessionId: id });
     updateItem(task.issue, { sessions: { ...sessions, [role]: id } });
   }
-  const started = new Date();
-  const logFile = path.join(STATE, 'logs', `${task.issue}-${role}-${started.toISOString().replace(/[:.]/g, '-')}.log`);
+  let started = new Date();
+  let files = sessionFiles({ logsDir: path.join(STATE, 'logs'), issue: task.issue, role, started });
   const modelName = model ?? agentModel(runtime, role);
   markLock(task.issue, { role, startedAt: started.toISOString() });
   log(`${task.issue}: ${role} starts in ${wt}${resumed ? ' (resumed)' : ''}, cap $${budget}, model ${modelName}`);
   // Once claude runs, a restart resumes the session instead of repeating the instructions. Not before: a claude that
   // does not start leaves the step's message (findings, Yoan's answer) in the queue for the next try.
-  const { code, stdout, spawnError } = await runClaude(args, wt, logFile, role, () => updateItem(task.issue, { message: CONTINUE, resumeNow: undefined }));
+  const onStart = () => updateItem(task.issue, { message: CONTINUE, resumeNow: undefined });
+  let { code, stdout, bytes, spawnError } = await runClaude(args, wt, files, role, onStart);
   if (spawnError) throw new Error(`claude did not start: ${spawnError.message}`);
+  // Exit code 0 and no readable result: the output was cut, not the work. The same session is resumed once; a second
+  // unreadable result is an error as before (INV-195 К4, К5).
+  for (let tries = 0; ; tries += 1) {
+    const step = unreadableResult({ code, stdout, bytes, tries });
+    if (step?.action !== 'resume') break;
+    ledger({ ...step.entry, issue: task.issue, role, stage: task.stage, branch: task.branch, session: id, exitCode: code, result: files.resultFile, log: files.logFile });
+    log(`${task.issue}: ${role} left an unreadable result (${bytes} bytes); the same session is resumed once`);
+    started = new Date();
+    files = sessionFiles({ logsDir: path.join(STATE, 'logs'), issue: task.issue, role, started });
+    markLock(task.issue, { role, startedAt: started.toISOString() });
+    ({ code, stdout, bytes, spawnError } = await runClaude(sessionArgs({ ...base, prompt: step.message, resume: id }), wt, files, role, onStart));
+    if (spawnError) throw new Error(`claude did not start: ${spawnError.message}`);
+  }
+  const logFile = files.logFile;
   const result = parseResult(stdout);
   const status = classify(result);
   const ended = new Date();
@@ -436,7 +443,7 @@ async function runSession(task, role, wt, budget) {
   const runCost = result.costUsd == null ? null : entryCosts([...readLedger(), { session, sessionCostUsd: result.costUsd }]).at(-1);
   ledger({
     issue: task.issue, role, stage: task.stage, branch: task.branch, session, model: modelName, started: started.toISOString(), ended: ended.toISOString(),
-    minutes: minutesBetween(started, ended), status, exitCode: code, costUsd: runCost, sessionCostUsd: result.costUsd, turns: result.turns, log: logFile,
+    minutes: minutesBetween(started, ended), status, exitCode: code, costUsd: runCost, sessionCostUsd: result.costUsd, turns: result.turns, result: files.resultFile, log: logFile,
   });
   log(`${task.issue}: ${role} ${status}${runCost == null ? '' : ` $${runCost.toFixed(2)}`}`);
   return { status, text: result.text, report: parseOutcome(result.text).report, session };
@@ -1214,7 +1221,7 @@ function smokeEnv(extra = {}) {
 }
 
 // A process without blocking the runner (the sessions go on, К8): its exit code and its stdout and stderr together.
-function runProcess(cmd, args, { cwd, env, timeoutMs = SMOKE_TIMEOUT_MS } = {}) {
+function runCommand(cmd, args, { cwd, env, timeoutMs = SMOKE_TIMEOUT_MS } = {}) {
   return new Promise((resolve) => {
     let output = '';
     const keep = (data) => {
@@ -1249,7 +1256,7 @@ async function prepareSmokeCopy(sha) {
   const repo = config.repos.invoicely;
   const dir = path.join(repo, '.claude', 'worktrees', 'smoke');
   async function step(cmd, args, cwd, env) {
-    const r = await runProcess(cmd, args, { cwd, env, timeoutMs: 15 * 60 * 1000 });
+    const r = await runCommand(cmd, args, { cwd, env, timeoutMs: 15 * 60 * 1000 });
     if (r.code !== 0) throw new Error(`${cmd} ${args.join(' ')}: ${r.output.trim().split('\n').slice(-3).join(' ').slice(0, 300)}`);
   }
   await step('git', ['fetch', '-q', 'origin'], repo, process.env);
@@ -1294,7 +1301,7 @@ const smokeCheck = createSmokeTrigger({
   sleep,
   now: () => Date.now(),
   prepareCopy: prepareSmokeCopy,
-  run: (cmd, args, { cwd, env } = {}) => runProcess(cmd, args, { cwd, env: smokeEnv(env) }),
+  run: (cmd, args, { cwd, env } = {}) => runCommand(cmd, args, { cwd, env: smokeEnv(env) }),
   accountFile: STAGING_ACCOUNT,
   ledger,
   log,
