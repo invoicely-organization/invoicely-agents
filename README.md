@@ -5,7 +5,7 @@ The agents, hooks, review workflow and runner that build Invoicely. How we work 
 ## The process (INV-64)
 
 1. Yoan moves a task to Ready in Linear. The runner takes it, unless a task that blocks it is still open.
-2. test-author writes the tests from the task's "Как проверявам" in its own session; the runner commits them. The implementer, in another session, writes the code until they pass; the runner commits, pushes and opens the PR to main as the bot. A test the implementer calls wrong goes back to test-author with the reason.
+2. test-author writes the tests from the task's "Как проверявам" in its own session; the runner commits them. The implementer, in another session, writes the code until they pass; the runner commits, pushes and opens the PR to main as the bot. A test the implementer calls wrong goes back to test-author with the reason. For a task labelled `frontend`, before the push the design-reviewer (a read-only session with the knowledge folder) compares the screen with the approved prototype's pictures, the flow sketches and the theme; what differs goes back to the implementer in at most 2 design rounds, which are not review rounds, and what is still open is written into the PR description under "Дизайн: отворени бележки". The step never waits for Yoan and is skipped when the knowledge folder or `prototype/screens/INDEX.md` is missing.
 3. The review job in CI runs the reviewer agent, which writes a GitHub review, inline where it can.
 4. Findings or a red CI: the implementer fixes them in the same PR and the reviewer looks again; after 3 rounds the task goes to "Чака Йоан" with the question.
 5. Reviewer PASS and green CI: the runner merges.
@@ -15,9 +15,9 @@ A task labelled `invoicely-agents` is worked on in this repo, any other in `invo
 
 ## Layout
 
-- `agents/`: `test-author`, `implementer`, `reviewer`, written from `templates/agent.md`
+- `agents/`: `test-author`, `implementer`, `design-reviewer`, `reviewer`, written from `templates/agent.md`
 - `factory/`: the runner (`node factory/factory.mjs`), its session prompts in `factory/prompts/`, its tests in `factory/test/`
-- `policies/role-guard.yaml`: what each agent may write. test-author writes tests only, the implementer everything but tests, the reviewer nothing; `fixtures/etalons/` is locked for all
+- `policies/role-guard.yaml`: what each agent may write. test-author writes tests only, the implementer everything but tests, the reviewer nothing, and the design-reviewer, which has no entry, nothing; `fixtures/etalons/` is locked for all
 - `hooks/`: secret-guard (no agent reads secrets), role-guard and change-audit (the policy, by the runner's `INVOICELY_ROLE` or a subagent's type), main-guard (no push to main, force push, merge or approval by an agent), copy-guard (task copies are the runner's), action-log. The runner also checks every session's diff against the policy
 - `scripts/review-pr.mjs`: the review job; `scripts/run-evals.mjs` and `scripts/eval-cost.mjs`: evals by hand
 - `.github/workflows/ci.yml`: plugin validation and the hook and factory tests, a secret scan, and the review; `review.yml`: the shared review job, which `invoicely` calls too

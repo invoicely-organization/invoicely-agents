@@ -6,6 +6,8 @@
 //      session, writes the code until they pass; the runner commits, pushes and opens the PR to main. The role guard
 //      locks the tests for the implementer and the code for test-author, and the runner checks every session's diff.
 //      A test the implementer calls wrong goes back to test-author with the reason.
+//      A task labelled frontend is compared with the approved prototype before the push, by a read-only session of
+//      the role design-reviewer; what differs goes back to the implementer, at most 2 design rounds (design-check.mjs).
 //   3. The reviewer reads the PR in CI (the review job) and writes a GitHub review, inline where it can.
 //   4. Findings or a red CI: the implementer fixes them in the same PR and the reviewer looks again, up to 5 rounds;
 //      then the task goes to "Чака Йоан" as a БЛОК. An exhausted Max limit is not a failure: the step waits and runs
@@ -55,6 +57,7 @@ import {
 } from './review-threads.mjs';
 import { emptyTrash, removeCopy } from './copies.mjs';
 import { knowledgeSection, knowledgeSyncDue, syncKnowledge } from './knowledge.mjs';
+import { DESIGN_BUDGET_USD, DESIGN_ROLE, DESIGN_TOOLS, designCheckStep, designRecheckMessage, designResult, designSection, designStep, PROTOTYPE_INDEX, withDesignSection } from './design-check.mjs';
 import { runProcess } from './session-process.mjs';
 import { createSmokeTrigger } from './smoke.mjs';
 import { appendLedger, readQueue as readQueueFile, updateItem as updateQueueItem, writeQueue as writeQueueFile } from './store.mjs';
@@ -396,13 +399,16 @@ async function maybeSyncKnowledge(force = false) {
 
 // One session of a role on the task's copy: a new one with the role's prompt, or the same session resumed with a
 // message. Returns what the session left: its status, its report and what it cost.
-async function runSession(task, role, wt, budget) {
+// `opts` are for a session that is not one of the two builders (the design check): `tools` instead of the builders'
+// tools, `vars` more values for the role's prompt, `savedDocuments` to read the documents the builders got instead of
+// Linear again.
+async function runSession(task, role, wt, budget, opts = {}) {
   const runtime = ensureRuntime();
   const sessions = task.sessions ?? {};
   // The implementer's fix rounds 4 and 5 run on Fable; every other session on its agent file's model (К7).
   const model = sessionModel({ role, round: task.stage === 'fix' ? task.round : 0 });
   const knowledge = knowledgeDir();
-  const base = { role, pluginDir: runtime, sandboxFile: SANDBOX, budget, model, tools: [...COMMON_TOOLS, ...(REPO_TOOLS[task.repo] ?? [])], addDirs: knowledge ? [knowledge] : [] };
+  const base = { role, pluginDir: runtime, sandboxFile: SANDBOX, budget, model, tools: [...COMMON_TOOLS, ...(REPO_TOOLS[task.repo] ?? [])], addDirs: knowledge ? [knowledge] : [], ...(opts.tools ? { tools: opts.tools } : {}) };
   let args;
   let id = sessions[role] && sessionExists(wt, sessions[role]) ? sessions[role] : null;
   if (sessions[role] && !id) log(`${task.issue}: ${role} session ${sessions[role]} has no transcript, so a new session starts`);
@@ -413,7 +419,8 @@ async function runSession(task, role, wt, budget) {
     // The Linear documents the task links, read now for their last version (INV-71). A document that cannot be read
     // stops the task with a question, before any session starts.
     const text = fs.readFileSync(task.brief, 'utf8').trim();
-    const { docs, unreadable } = await readTaskDocuments(task, text);
+    const saved = opts.savedDocuments ? readJson(documentsFile(task), null) : null;
+    const { docs, unreadable } = saved ? { docs: saved, unreadable: [] } : await readTaskDocuments(task, text);
     const gate = sessionGate({ text, unreadable });
     if (gate.action === 'ask') {
       await askYoan(task, {
@@ -429,7 +436,7 @@ async function runSession(task, role, wt, budget) {
     id = crypto.randomUUID();
     // A frontend or backend task gets its role's rules after the prompt; any other task the prompt as it is (INV-103).
     const prompt = rolePrompt(fillTemplate(fs.readFileSync(path.join(HERE, 'prompts', `${role}.md`), 'utf8'), {
-      ISSUE: task.issue, TASK: text, DOCUMENTS: documentsBlock(docs), WT: wt, REPO: task.repo, BRANCH: task.branch, TESTS: testsLine(task),
+      ISSUE: task.issue, TASK: text, DOCUMENTS: documentsBlock(docs), WT: wt, REPO: task.repo, BRANCH: task.branch, TESTS: testsLine(task), ...(opts.vars ?? {}),
     }), task.role ?? null) + (knowledge ? `\n\n${knowledgeSection(knowledge, task.role ?? null)}` : '');
     const message = task.message && task.message !== CONTINUE ? task.message : '';
     args = sessionArgs({ ...base, prompt: message ? `${prompt}\n\n${message}` : prompt, sessionId: id });
@@ -658,7 +665,8 @@ async function stepCode(task) {
     }
     threadAnswers = { notes: task.notes, report };
   }
-  await commitAll(wt, task.stage === 'fix' ? `${task.issue}: fix round ${round}` : `${task.issue}: ${task.title}`);
+  const designRound = task.stage === 'design-fix';
+  await commitAll(wt, task.stage === 'fix' ? `${task.issue}: fix round ${round}` : designRound ? `${task.issue}: design round ${task.designRounds ?? 1}` : `${task.issue}: ${task.title}`);
   if (git(wt, ['rev-list', '--count', 'origin/main..HEAD']) === '0') {
     await askYoan(task, {
       kind: 'question', role: 'implementer',
@@ -669,11 +677,82 @@ async function stepCode(task) {
     });
     return;
   }
+  // A frontend task whose web files changed since the last design check is compared with the prototype before the
+  // push (design-check.mjs); every other task is pushed as before.
+  const design = designCheckStep({ role: task.role ?? null, files: filesSinceDesignCheck(task, wt), hasPrototype: Boolean(prototypeIndex()) });
+  if (design.log) log(`${task.issue}: ${design.log}`);
+  // A design round's report joins the one it follows: before the PR the summary of the code, after it the fix round's.
+  const reports = (first) => [first, r.report].filter(Boolean).join('\n\n');
   updateItem(task.issue, {
-    stage: 'publish', message: undefined, guardRetry: undefined, conflictTries: undefined, freshConflict: undefined,
-    ...(task.stage === 'code' ? { report: r.report } : { fixReport: threadAnswers?.report ?? r.report }),
+    stage: design.action === 'check' ? 'design' : 'publish', guardRetry: undefined, conflictTries: undefined, freshConflict: undefined,
+    message: design.action === 'check' && designRound ? designRecheckMessage({ review: task.designReview, report: r.report }) : undefined,
+    ...(task.stage === 'code' ? { report: r.report } : designRound && !task.pr ? { report: reports(task.report) } : { fixReport: designRound ? reports(task.fixReport) : threadAnswers?.report ?? r.report }),
     ...(threadAnswers ? { threadAnswers, notes: undefined, noteReports: undefined } : {}),
   });
+  if (design.action === 'check') return log(`${task.issue}: the design check comes before the push`);
+  await publish(readQueue().find((t) => t.issue === task.issue));
+}
+
+// The prototype's picture index in the knowledge folder; null when the folder or the file is missing.
+function prototypeIndex() {
+  const dir = knowledgeDir();
+  const file = dir ? path.join(dir, PROTOTYPE_INDEX) : null;
+  return file && fs.existsSync(file) ? file : null;
+}
+
+// The files the branch changed since the last design check, or against main before the first one.
+function filesSinceDesignCheck(task, wt) {
+  if (task.designSha) {
+    try {
+      return gitZ(wt, ['diff', '--no-renames', '--name-only', '-z', `${task.designSha}..HEAD`]);
+    } catch {
+      // the commit of the last check is gone (a copy made again): compare with main
+    }
+  }
+  return gitZ(wt, ['diff', '--no-renames', '--name-only', '-z', 'origin/main...HEAD']);
+}
+
+// The design check (design-check.mjs): a read-only session of the role design-reviewer compares the screen with the
+// prototype. A check that does not pass goes back to the implementer as a design round (stage design-fix, not one of
+// the review's fix rounds), at most MAX_DESIGN_ROUNDS times; then the PR is pushed with what is open written in its
+// description. The step never asks Yoan: a session that fails or gives no readable answer is skipped with a line in
+// the PR, and the task goes on.
+async function stepDesign(task) {
+  const wt = ensureWorktree(task);
+  const head = git(wt, ['rev-parse', 'HEAD']);
+  const files = gitZ(wt, ['diff', '--no-renames', '--name-only', '-z', 'origin/main...HEAD']).filter((file) => file.startsWith('apps/web/'));
+  // The folder went away after the implementer's step: skipped with one line, the task goes on as it was.
+  if (!prototypeIndex()) {
+    log(`${task.issue}: the knowledge folder or its ${PROTOTYPE_INDEX} is missing; the design check is skipped`);
+    updateItem(task.issue, { stage: 'publish', message: undefined });
+    return publish(readQueue().find((t) => t.issue === task.issue));
+  }
+  const r = await runSession(task, DESIGN_ROLE, wt, DESIGN_BUDGET_USD, { tools: [...DESIGN_TOOLS], savedDocuments: true, vars: { FILES: files.join('\n') } });
+  if (r.status === 'asked') return;
+  // The Max limit is waited for like in every step; a limit that does not reset skips the check instead of asking.
+  if (r.status === 'limit' && (task.limitWaits ?? 0) < MAX_LIMIT_WAITS) {
+    await settleSession(task, DESIGN_ROLE, r);
+    return;
+  }
+  const rounds = task.designRounds ?? 0;
+  // A session that ended without its RESULT line may still hold the answer; an error or a spent cap holds none.
+  const result = r.status === 'done' || r.status === 'question' ? designResult(r.text, { rounds }) : null;
+  const step = designStep({ result, rounds, review: r.report });
+  ledger({
+    issue: task.issue, role: DESIGN_ROLE, status: 'design', verdict: result?.verdict ?? 'UNREAD', score: result?.score ?? null, round: rounds,
+    screens: result?.screens ?? [], findings: (result?.findings ?? []).slice(0, 12), sha: head, ended: new Date().toISOString(),
+  });
+  // Every check is a session of its own: a later one starts fresh and gets the earlier review in its message.
+  const sessions = { ...(task.sessions ?? {}) };
+  delete sessions[DESIGN_ROLE];
+  const common = { sessions, designSha: head, designNote: step.note, limitWaits: undefined, waitUntil: undefined, guardRetry: undefined };
+  if (step.action === 'fix') {
+    updateItem(task.issue, { ...common, stage: 'design-fix', designRounds: step.round, designReview: r.report, message: step.message });
+    log(`${task.issue}: the design check did not pass (score ${result.score}); design round ${step.round} goes to the implementer`);
+    return;
+  }
+  updateItem(task.issue, { ...common, stage: 'publish', designReview: undefined, message: undefined });
+  log(`${task.issue}: the design check ${result ? `ended ${result.verdict} (score ${result.score})${result.verdict === 'FAIL' ? '; its open findings go into the PR' : ''}` : 'gave no result; the task goes on unchecked'}`);
   await publish(readQueue().find((t) => t.issue === task.issue));
 }
 
@@ -786,10 +865,13 @@ async function mergeMainAgain(task, wt) {
 async function publish(task) {
   const wt = ensureWorktree(task);
   const sha = await push(task, wt);
-  const pr = task.pr ?? (await existingPr(task)) ?? (await openPr(task, task.report));
+  const known = task.pr ?? (await existingPr(task));
+  const pr = known ?? (await openPr(task, task.report));
   // The reviewer reads the summary from the description: after a fix round "Какво е направено" is the round's report,
   // also when the round changed no file; an empty report leaves the description as it is (INV-191 К1-К3).
   if (task.pr && task.fixReport) await editPrBody({ ...task, pr }, (body) => replaceDoneSection(body, task.fixReport));
+  // The design check's line or open findings, for the reviewer in CI; openPr writes them into a new PR itself.
+  if (known && task.designNote) await editPrBody({ ...task, pr }, (body) => withDesignSection(body, designSection(task.designNote)));
   updateItem(task.issue, {
     stage: 'review', pr, pushedSha: sha, reviewSince: new Date().toISOString(), reviewReruns: undefined, rerunAt: undefined, stuckReruns: undefined,
     // No new commit since the last review (the implementer changed nothing after an answer or a finding): the review
@@ -958,7 +1040,8 @@ async function openPr(task, report) {
   const tail = `Linear: ${task.issue}`;
   // The role's rules and the files outside its bounds, for the reviewer to check (INV-103 К4, К5).
   const files = gitZ(ensureWorktree(task), ['diff', '--no-renames', '--name-only', '-z', 'origin/main...HEAD']);
-  const role = [prRoleSection(task.role ?? null), boundsFindings(outOfBounds(task.role ?? null, files))].filter(Boolean).join('\n\n');
+  // The design check's line or open findings come first (design-check.mjs).
+  const role = [designSection(task.designNote), prRoleSection(task.role ?? null), boundsFindings(outOfBounds(task.role ?? null, files))].filter(Boolean).join('\n\n');
   const roleLength = role ? role.length + 1 : 0;
   // The documents the agents got, for the reviewer in CI (INV-71); within GitHub's limit for the whole description.
   const docs = readJson(documentsFile(task), null) ?? (await readTaskDocuments(task, text)).docs;
@@ -1859,6 +1942,7 @@ async function runStep(task) {
   try {
     if (['tests', 'tests-fix', 'tests-conflict'].includes(task.stage)) await stepTests(task);
     else if (task.stage === 'publish') await publish(task);
+    else if (task.stage === 'design') await stepDesign(task);
     else await stepCode(task);
     updateItem(task.issue, { startFailures: undefined });
   } finally {
