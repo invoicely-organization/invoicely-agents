@@ -47,6 +47,10 @@ import {
   statusLines, stoppedTaskPlan, summaryBody, taskCost, testConflictStep, transcriptFile,
 } from './lib.mjs';
 import { ciLog } from './ci-log.mjs';
+import {
+  ANSWER_ATTEMPTS, answerStep, BOT, debtIssue, noteAnswers, notesBlock, passActions, readThreads, reopenActions, reviewNotes, reviewWarnings, runThreadActions,
+  summaryComment, tally,
+} from './review-threads.mjs';
 import { appendLedger, readQueue as readQueueFile, updateItem as updateQueueItem, writeQueue as writeQueueFile } from './store.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -608,6 +612,19 @@ async function stepCode(task) {
     return;
   }
   const round = task.round ?? 0;
+  // Every note of the review needs the implementer's line; the missing ones go back to the same session once (К3).
+  let threadAnswers;
+  if (task.stage === 'fix' && task.notes?.length) {
+    const reports = [...(task.noteReports ?? []), r.report];
+    const report = reports.join('\n\n');
+    const step = answerStep({ notes: task.notes, report, attempt: reports.length });
+    if (step.action === 'remind') {
+      updateItem(task.issue, { noteReports: reports, resumeNow: true, message: step.message, guardRetry: undefined, sessions: { ...(task.sessions ?? {}), implementer: r.session } });
+      log(`${task.issue}: the implementer gave no line for note(s) ${step.missing.join(', ')}; it adds them`);
+      return;
+    }
+    threadAnswers = { notes: task.notes, report };
+  }
   await commitAll(wt, task.stage === 'fix' ? `${task.issue}: fix round ${round}` : `${task.issue}: ${task.title}`);
   if (git(wt, ['rev-list', '--count', 'origin/main..HEAD']) === '0') {
     await askYoan(task, {
@@ -621,7 +638,8 @@ async function stepCode(task) {
   }
   updateItem(task.issue, {
     stage: 'publish', message: undefined, guardRetry: undefined, conflictTries: undefined, freshConflict: undefined,
-    ...(task.stage === 'code' ? { report: r.report } : { fixReport: r.report }),
+    ...(task.stage === 'code' ? { report: r.report } : { fixReport: threadAnswers?.report ?? r.report }),
+    ...(threadAnswers ? { threadAnswers, notes: undefined, noteReports: undefined } : {}),
   });
   await publish(readQueue().find((t) => t.issue === task.issue));
 }
@@ -743,6 +761,8 @@ async function publish(task) {
     needsReviewRerun: task.pr && sha === task.pushedSha ? true : undefined,
   });
   log(`${task.issue}: pushed ${sha.slice(0, 10)}; the reviewer reads ${pr}`);
+  // The implementer's answers to the review's notes, with the pushed commit (INV-102 К1).
+  if (task.threadAnswers) await answerNotes({ ...task, pr }, sha);
   // The implementer's report of a fix round goes to the PR, where the discussion of the code is (INV-96).
   if (task.fixReport && (await prComment({ ...task, pr }, prReportBody({ issue: task.issue, report: task.fixReport, title: `Кръг ${task.round ?? ''}: отчетът на implementer` })))) {
     updateItem(task.issue, { fixReport: undefined });
@@ -761,6 +781,114 @@ async function prComment(task, body) {
     return false;
   } finally {
     fs.rmSync(file, { force: true });
+  }
+}
+
+// --- The review's threads on the PR (INV-102) ---
+
+// GitHub's GraphQL as the bot: gives `data` and throws on an API error.
+async function ghGraphql(task, query, vars = {}) {
+  const args = ['api', 'graphql', '-f', `query=${query}`];
+  for (const [name, value] of Object.entries(vars)) args.push(typeof value === 'string' ? '-f' : '-F', `${name}=${value}`);
+  const out = await gh(args, { asBot: true, json: true, cwd: repoDir(task) });
+  if (out?.errors?.length) throw new Error(`GraphQL: ${out.errors.map((e) => e.message).join('; ')}`);
+  return out?.data;
+}
+
+function botLogin() {
+  const slug = appSettings(STATE)?.slug;
+  return slug ? `${slug}[bot]` : BOT;
+}
+
+// What runThreadActions and readThreads need for the task's PR. A comment GitHub refused is logged by prComment.
+function threadTools(task, number) {
+  const [owner, repo] = (repoSlug(repoDir(task)) ?? '').split('/');
+  return {
+    owner, repo, number: Number(number ?? /\/pull\/(\d+)/.exec(task.pr ?? '')?.[1]),
+    graphql: (query, vars) => ghGraphql(task, query, vars),
+    comment: (body) => threadComment(task, body),
+    log: (text) => log(`${task.issue}: ${text}`),
+  };
+}
+
+async function threadComment(task, body) {
+  if (!(await prComment(task, body))) throw new Error('the PR comment was not written');
+}
+
+// A review that did not pass: threads in which the reviewer wrote after the bot's reply are reopened (К4), and the
+// open threads and the findings of the review's text become the numbered notes of the fix round.
+async function roundNotes(task, review) {
+  const tools = threadTools(task);
+  const bot = botLogin();
+  let threads = await readThreads(tools);
+  const reopen = reopenActions({ threads, bot });
+  if (reopen.length) {
+    await runThreadActions({ ...tools, actions: reopen });
+    const ids = new Set(reopen.map((a) => a.threadId));
+    threads = threads.map((t) => (ids.has(t.id) ? { ...t, isResolved: false } : t));
+    log(`${task.issue}: ${reopen.length} review thread(s) reopened`);
+  }
+  return reviewNotes({ threads, reviewText: review, bot });
+}
+
+// After the push of a fix round: the implementer's lines as the bot's replies, resolves and one comment (К1, К2, К9).
+async function answerNotes(task, sha) {
+  const answers = task.threadAnswers;
+  if (!answers?.notes?.length) return;
+  const step = answerStep({ notes: answers.notes, report: answers.report, sha, attempt: ANSWER_ATTEMPTS });
+  await runThreadActions({ ...threadTools(task), actions: step.actions });
+  // The notes without a thread count in the summary too: tally reads only the threads.
+  const answered = new Map(noteAnswers(answers.report).map((a) => [a.n, a]));
+  const textTally = { fixed: 0, rejected: 0, ...(task.textTally ?? {}) };
+  for (const note of answers.notes.filter((n) => !n.threadId)) {
+    const a = answered.get(note.n);
+    if (a) textTally[a.fixed ? 'fixed' : 'rejected'] += 1;
+  }
+  updateItem(task.issue, { threadAnswers: undefined, textTally });
+  log(`${task.issue}: answered ${answers.notes.length} review note(s) on ${task.pr}`);
+}
+
+// At PASS, before the merge: the open threads are closed, the warnings become a Linear task and the summary is the
+// bot's last comment (К5, К6, К7). Nothing here stops the merge (К8).
+async function closeReview(task, d, number) {
+  if (task.passSummarySha === d.sha) return;
+  try {
+    const tools = threadTools(task, number);
+    const threads = await readThreads(tools);
+    const warnings = reviewWarnings(reviewText(d.reviewEntry?.body));
+    const debt = task.debtIssue ?? (await createDebtIssue(task, warnings));
+    const counts = tally({ threads, bot: botLogin() });
+    const rounds = readLedger().filter((e) => e.issue === task.issue && e.status === 'review' && (!task.since || Date.parse(e.ended) >= Date.parse(task.since))).length;
+    const summary = summaryComment({
+      rounds: Math.max(rounds, 1), fixed: counts.fixed + (task.textTally?.fixed ?? 0), rejected: counts.rejected + (task.textTally?.rejected ?? 0),
+      warnings: warnings.length, debt,
+    });
+    await runThreadActions({ ...tools, actions: passActions({ threads, summary }) });
+    updateItem(task.issue, { passSummarySha: d.sha });
+  } catch (error) {
+    log(`${task.issue}: closing the review threads failed, the merge goes on: ${error.message.split('\n')[0]}`);
+  }
+}
+
+// The Linear task for the warnings of the PASS review, in Backlog in the merged task's project; its key or null.
+async function createDebtIssue(task, warnings) {
+  if (!warnings.length) return null;
+  try {
+    const issue = (await linear('query($id:String!){issue(id:$id){id project{id} team{id states{nodes{id name}}}}}', { id: task.issue }))?.issue;
+    if (!issue) return null;
+    const debt = debtIssue({ issue: task.issue, pr: task.pr, warnings, projectId: issue.project?.id ?? null });
+    const state = issue.team?.states?.nodes?.find((s) => s.name === debt.state);
+    const input = { teamId: issue.team.id, title: debt.title, description: debt.description, ...(state ? { stateId: state.id } : {}), ...(debt.projectId ? { projectId: debt.projectId } : {}) };
+    const created = (await linear('mutation($input:IssueCreateInput!){issueCreate(input:$input){issue{identifier}}}', { input }))?.issueCreate?.issue?.identifier ?? null;
+    if (!created) return null;
+    updateItem(task.issue, { debtIssue: created });
+    // The debt is for the same repo as the merged task.
+    if (task.repo === 'invoicely-agents') await addLabel(created, 'invoicely-agents');
+    log(`${task.issue}: ${warnings.length} warning(s) of the review are in ${created}`);
+    return created;
+  } catch (error) {
+    log(`${task.issue}: the debt task was not created: ${error.message.slice(0, 300)}`);
+    return null;
   }
 }
 
@@ -836,8 +964,19 @@ async function fixRound(task, { review = null, failed = [], conflict = null, che
     await askYoan(task, { kind: 'rounds', role: 'implementer', body: step.body });
     return;
   }
-  updateItem(task.issue, { stage: 'fix', round, message: note ? `${step.message}\n\n${note}` : step.message, reviewReruns: undefined, waitUntil: undefined, limitWaits: undefined });
-  log(`${task.issue}: fix round ${round}${review ? ' (review)' : ''}${failed.length ? ` (${failed.join(', ')})` : ''}${conflict ? ' (conflict with main)' : ''}`);
+  // The reviewer's notes, numbered, each answered by the implementer with a line the runner posts in its thread (INV-102).
+  const notes = review ? await roundNotes(task, review).catch((error) => {
+    log(`${task.issue}: the review's notes could not be numbered, the round goes on without them: ${error.message.split('\n')[0]}`);
+    return [];
+  }) : [];
+  // A "deleted/changed" conflict in the implementer's files, in words (INV-187 Какво правим 3).
+  const withNote = note ? `${step.message}\n\n${note}` : step.message;
+  const message = notes.length ? `${withNote}\n\n${notesBlock(notes)}` : withNote;
+  updateItem(task.issue, {
+    stage: 'fix', round, message, reviewReruns: undefined, waitUntil: undefined, limitWaits: undefined,
+    notes: notes.length ? notes : undefined, noteReports: undefined,
+  });
+  log(`${task.issue}: fix round ${round}${review ? ` (review, ${notes.length} note(s))` : ''}${failed.length ? ` (${failed.join(', ')})` : ''}${conflict ? ' (conflict with main)' : ''}`);
 }
 
 // main moved on and the PR conflicts with it: the runner merges main into the copy. A clean merge is pushed; otherwise
@@ -956,6 +1095,8 @@ async function processReview(task) {
     case 'merge':
       // The agents' whole report goes to the PR first (К10).
       await postReport(task);
+      // Then the threads are closed, the warnings become a task and the summary is the bot's last comment (INV-102).
+      await closeReview(task, d, view.number);
       // Only the head the reviewer passed: a push after the review would make GitHub refuse the merge.
       await gh(['pr', 'merge', task.pr, '--squash', '--match-head-commit', d.sha], { asBot: true, cwd });
       log(`${task.issue}: merged ${task.pr}`);
