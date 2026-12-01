@@ -39,6 +39,7 @@ import { documentsBlock, linearDocument, linearGlossary, prDocumentsSection, sel
 import { cleanupSummary, oldLogs, parseWorktrees, planCleanup } from './janitor.mjs';
 import { linearClient, mention } from './linear.mjs';
 import { answerAfter, planFromReady } from './linear-sync.mjs';
+import { boundsFindings, outOfBounds, prRoleSection, roleGate, rolePrompt } from './role-rules.mjs';
 import {
   blockBody, budgetAnswer, budgetStep, classify, entryCosts, fillTemplate, findingLines, isReviewCheck, LINEAR_COMMENT_LIMIT, limitWaitEntry, linearText,
   maxSessionsOf, mergedStep, minutesBetween, newQueueEntry, parseOutcome, parseResult, prReportBody, questionStep, retryAt, reviewDecision,
@@ -394,9 +395,10 @@ async function runSession(task, role, wt, budget) {
     fs.writeFileSync(documentsFile(task), JSON.stringify(docs));
     // The session gets its id up front and the queue remembers it, so a run cut off by a restart resumes it.
     id = crypto.randomUUID();
-    const prompt = fillTemplate(fs.readFileSync(path.join(HERE, 'prompts', `${role}.md`), 'utf8'), {
+    // A frontend or backend task gets its role's rules after the prompt; any other task the prompt as it is (INV-103).
+    const prompt = rolePrompt(fillTemplate(fs.readFileSync(path.join(HERE, 'prompts', `${role}.md`), 'utf8'), {
       ISSUE: task.issue, TASK: text, DOCUMENTS: documentsBlock(docs), WT: wt, REPO: task.repo, BRANCH: task.branch, TESTS: testsLine(task),
-    });
+    }), task.role ?? null);
     const message = task.message && task.message !== CONTINUE ? task.message : '';
     args = sessionArgs({ ...base, prompt: message ? `${prompt}\n\n${message}` : prompt, sessionId: id });
     updateItem(task.issue, { sessions: { ...sessions, [role]: id } });
@@ -643,10 +645,14 @@ async function openPr(task, report) {
     `## Тестове (test-author)`, '', testsLine(task), '',
   ].join('\n');
   const tail = `Linear: ${task.issue}`;
+  // The role's rules and the files outside its bounds, for the reviewer to check (INV-103 К4, К5).
+  const files = gitZ(ensureWorktree(task), ['diff', '--no-renames', '--name-only', '-z', 'origin/main...HEAD']);
+  const role = [prRoleSection(task.role ?? null), boundsFindings(outOfBounds(task.role ?? null, files))].filter(Boolean).join('\n\n');
+  const roleLength = role ? role.length + 1 : 0;
   // The documents the agents got, for the reviewer in CI (INV-71); within GitHub's limit for the whole description.
   const docs = readJson(documentsFile(task), null) ?? (await readTaskDocuments(task, text)).docs;
-  const section = prDocumentsSection(docs, PR_BODY_LIMIT - head.length - tail.length - 4);
-  const body = [head, ...(section ? [section, ''] : []), tail].join('\n');
+  const section = prDocumentsSection(docs, PR_BODY_LIMIT - head.length - roleLength - tail.length - 4);
+  const body = [head, ...(role ? [role, ''] : []), ...(section ? [section, ''] : []), tail].join('\n');
   fs.writeFileSync(file, body);
   try {
     const slug = repoSlug(repoDir(task));
@@ -1007,6 +1013,20 @@ async function askNoCriteria(issue, what) {
   await comment(issue, `${who ? `${who} ` : ''}**Чака:** ${what}\n\n**Какво да направиш:** добави раздел "Как проверявам" с поне една проверка и върни задачата в Ready.\n\n**Ако не отговориш:** задачата стои, сесия не се пуска.`);
 }
 
+// A task with both role labels never entered the queue either (INV-103 К3): Yoan splits it or drops a label and moves
+// it back to Ready.
+async function askRoleSplit(issue, body) {
+  ledger({ issue, status: 'needs_answer', kind: 'role_split' });
+  log(`${issue}: both frontend and backend; waits for Yoan`);
+  const who = await yoanMention();
+  try {
+    await setState(issue, 'Чака Йоан');
+  } catch (error) {
+    log(`linear: ${error.message.slice(0, 300)}`);
+  }
+  await comment(issue, `${who ? `${who} ` : ''}${body}`);
+}
+
 // A new start never reuses a branch or a copy of an earlier run (a closed PR, a task started over): -2, -3, ...
 function freeBranch(task) {
   const repo = config.repos[task.repo];
@@ -1032,6 +1052,12 @@ async function takeReady() {
       logOnce(`repo:${task.issue}`, `linear: ${task.issue} is for ${task.repo}, which is not on this Mac`);
       continue;
     }
+    // Both frontend and backend: no session, the task goes back to Yoan with a short comment (INV-103 К3).
+    const roleCheck = roleGate(task.role);
+    if (roleCheck.action === 'stop') {
+      await askRoleSplit(task.issue, roleCheck.comment);
+      continue;
+    }
     // A task Yoan stopped (Backlog, Canceled) and put back in Ready goes on where it stopped, if its copy is still on
     // disk and its PR, if any, is open (INV-73); otherwise it starts over below, as a new task.
     const last = [...entries].reverse().find((e) => e.issue === task.issue && ['stopped', 'merged', 'closed'].includes(e.status));
@@ -1049,7 +1075,7 @@ async function takeReady() {
       plan = stoppedTaskPlan({ stopped: last.task, copyExists: fs.existsSync(copyPath(last.task)), prState });
     }
     if (plan === 'resume') {
-      writeQueue([...readQueue(), { ...last.task, ...(['tests', 'tests-fix', 'code', 'fix'].includes(last.task.stage) ? { message: last.task.message ?? CONTINUE } : {}) }]);
+      writeQueue([...readQueue(), { ...last.task, role: task.role, ...(['tests', 'tests-fix', 'code', 'fix'].includes(last.task.stage) ? { message: last.task.message ?? CONTINUE } : {}) }]);
       await setState(task.issue, last.task.stage === 'review' ? 'In Review' : 'In Progress');
       log(`linear: ${task.issue} goes on at ${last.task.stage}`);
       continue;
