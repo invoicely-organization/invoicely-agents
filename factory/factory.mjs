@@ -13,6 +13,8 @@
 //   5. Reviewer PASS and green CI: the runner writes the agents' whole report in the PR and merges.
 //   6. A short summary with the PR link goes into the task, which goes to Done; a UI task gets the label
 //      "Сутрешна проверка" for Yoan's check.
+//   7. After a merge into invoicely, the @smoke E2E scenarios run against staging in the background once it runs the
+//      merge commit; red becomes an Urgent fix task in Ready (smoke.mjs, INV-99).
 //
 // The runner does not wait for Yoan (INV-96): an agent's question goes back to the same session with the sources
 // (documents.mjs SOURCE_DOCUMENTS); only a "БЛОК:" line, more than 5 fix rounds, 3 times the budget or a review stuck
@@ -27,7 +29,7 @@
 //   factory clean [--dry-run]      copies and branches of finished tasks
 //   factory linear ask|comment <INV-xx> --body-file <file> | factory linear state <INV-xx> <state>
 //   factory service install|uninstall|status
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -52,6 +54,7 @@ import {
   summaryComment, tally,
 } from './review-threads.mjs';
 import { runProcess } from './session-process.mjs';
+import { createSmokeTrigger } from './smoke.mjs';
 import { appendLedger, readQueue as readQueueFile, updateItem as updateQueueItem, writeQueue as writeQueueFile } from './store.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -1172,6 +1175,8 @@ async function reviewerQuestion(task, text, reviewCheck) {
 async function finish(task) {
   ledger({ issue: task.issue, status: 'merged', pr: task.pr, branch: task.branch });
   updateItem(task.issue, null);
+  // The smoke check of staging goes on in the background, outside the sessions (INV-99 К8).
+  mergeFacts(task).then((m) => smokeCheck.merged(m)).catch((error) => log(`${task.issue}: smoke: ${error.message.split('\n')[0]}`));
   const entries = readLedger();
   const reviews = entries.filter((e) => e.issue === task.issue && e.status === 'review' && (!task.since || Date.parse(e.ended) >= Date.parse(task.since)));
   const summary = summaryBody({
@@ -1186,6 +1191,125 @@ async function finish(task) {
   for (const name of addLabels) await addLabel(task.issue, name);
   await cleanup({ repo: repoDir(task), only: task.branch });
 }
+
+// --- The smoke check of staging after a merge into invoicely (INV-99); the rules are in smoke.mjs ---
+
+// The test account is only on the runner's machine; the runner gives it to the e2e process, never to an agent.
+const STAGING_ACCOUNT = path.join(STATE, 'staging-test.env');
+const SMOKE_TIMEOUT_MS = 45 * 60 * 1000;
+
+// What the smoke check needs of a merge: the merge commit and the merged task's Linear project.
+async function mergeFacts(task) {
+  const repo = task.repo ?? 'invoicely';
+  if (repo !== 'invoicely') return { repo, issue: task.issue };
+  const view = await gh(['pr', 'view', task.pr, '--json', 'mergeCommit'], { json: true, cwd: repoDir(task) });
+  let projectId = null;
+  try {
+    projectId = (await linear('query($id:String!){issue(id:$id){project{id}}}', { id: task.issue }))?.issue?.project?.id ?? null;
+  } catch (error) {
+    log(`${task.issue}: smoke: the project is not known: ${error.message.slice(0, 200)}`);
+  }
+  return { repo, issue: task.issue, sha: view?.mergeCommit?.oid ?? null, projectId };
+}
+
+// The e2e process and the copy's installs get only what they need of the runner's environment: no Linear, GitHub or
+// other secrets of the runner.
+function smokeEnv(extra = {}) {
+  const keep = ['PATH', 'HOME', 'USER', 'SHELL', 'LANG', 'TMPDIR'];
+  const env = Object.fromEntries(keep.filter((k) => process.env[k] != null).map((k) => [k, process.env[k]]));
+  return { ...env, NO_COLOR: '1', FORCE_COLOR: '0', ...extra };
+}
+
+// A process without blocking the runner (the sessions go on, К8): its exit code and its stdout and stderr together.
+function runCommand(cmd, args, { cwd, env, timeoutMs = SMOKE_TIMEOUT_MS } = {}) {
+  return new Promise((resolve) => {
+    let output = '';
+    const keep = (data) => {
+      output += data;
+      if (output.length > 2_000_000) output = output.slice(-1_000_000);
+    };
+    let child;
+    try {
+      child = spawn(cmd, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      resolve({ code: null, output: error.message });
+      return;
+    }
+    const timer = setTimeout(() => child.kill('SIGTERM'), timeoutMs);
+    child.stdout.setEncoding('utf8').on('data', keep);
+    child.stderr.setEncoding('utf8').on('data', keep);
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      resolve({ code: null, output: `${output}\n${error.message}` });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code, output });
+    });
+  });
+}
+
+// The separate copy of main for smoke, .claude/worktrees/smoke (detached, so clean-up keeps it), on the commit, with
+// its dependencies and Chromium. The installs run every time: they are quick when nothing changed, and a commit may
+// change the lockfile or Playwright's version.
+async function prepareSmokeCopy(sha) {
+  const repo = config.repos.invoicely;
+  const dir = path.join(repo, '.claude', 'worktrees', 'smoke');
+  async function step(cmd, args, cwd, env) {
+    const r = await runCommand(cmd, args, { cwd, env, timeoutMs: 15 * 60 * 1000 });
+    if (r.code !== 0) throw new Error(`${cmd} ${args.join(' ')}: ${r.output.trim().split('\n').slice(-3).join(' ').slice(0, 300)}`);
+  }
+  await step('git', ['fetch', '-q', 'origin'], repo, process.env);
+  if (fs.existsSync(dir)) await step('git', ['checkout', '-q', '--force', '--detach', sha], dir, process.env);
+  else await step('git', ['worktree', 'add', '-q', '--detach', dir, sha], repo, process.env);
+  await step('pnpm', ['install', '--frozen-lockfile'], dir, smokeEnv());
+  await step('pnpm', ['exec', 'playwright', 'install', 'chromium'], dir, smokeEnv());
+  return dir;
+}
+
+// The team's issues whose title starts with "Staging smoke е червен", with their state type.
+async function smokeIssues() {
+  const query = 'query($team:String!,$t:String!){issues(first:100,filter:{team:{key:{eq:$team}},title:{startsWith:$t}}){nodes{identifier title state{type}}}}';
+  return (await linear(query, { team: config.linearTeam, t: 'Staging smoke е червен' }))?.issues?.nodes ?? [];
+}
+
+// The fix task in the merged task's team, in its state by name, related to the merged task.
+async function createSmokeIssue({ title, description, state, priority, projectId, relatedTo }) {
+  const merged = (await linear('query($id:String!){issue(id:$id){id team{id states{nodes{id name}}}}}', { id: relatedTo }))?.issue;
+  if (!merged) throw new Error(`Linear does not give ${relatedTo}`);
+  const stateId = merged.team?.states?.nodes?.find((s) => s.name === state)?.id;
+  const input = { teamId: merged.team.id, title, description, priority, ...(stateId ? { stateId } : {}), ...(projectId ? { projectId } : {}) };
+  const created = (await linear('mutation($input:IssueCreateInput!){issueCreate(input:$input){issue{id identifier}}}', { input }))?.issueCreate?.issue;
+  if (!created) throw new Error('Linear did not create the fix task');
+  try {
+    await linear('mutation($a:String!,$b:String!){issueRelationCreate(input:{issueId:$a,relatedIssueId:$b,type:related}){success}}', { a: created.id, b: merged.id });
+  } catch (error) {
+    log(`linear: ${created.identifier} is not related to ${relatedTo}: ${error.message.slice(0, 200)}`);
+  }
+  return { identifier: created.identifier };
+}
+
+// A GET of /health or /version.json; a status other than 2xx throws (Render asleep, a 502).
+async function fetchStagingText(url) {
+  const res = await fetch(url, { headers: { 'cache-control': 'no-cache' }, signal: AbortSignal.timeout(20 * 1000) });
+  if (!res.ok) throw new Error(`${url}: ${res.status}`);
+  return res.text();
+}
+
+const smokeCheck = createSmokeTrigger({
+  fetchText: fetchStagingText,
+  sleep,
+  now: () => Date.now(),
+  prepareCopy: prepareSmokeCopy,
+  run: (cmd, args, { cwd, env } = {}) => runCommand(cmd, args, { cwd, env: smokeEnv(env) }),
+  accountFile: STAGING_ACCOUNT,
+  ledger,
+  log,
+  smokeIssues,
+  createIssue: createSmokeIssue,
+  comment,
+  ask: linearAsk,
+});
 
 // --- Money ---
 
@@ -1305,6 +1429,18 @@ async function askYoan(task, { kind, role, what, todo, ifNot, details = '', body
     log(`linear: ${error.message.slice(0, 300)}`);
   }
   await comment(task.issue, body);
+}
+
+// `factory linear ask`: a question that mentions Yoan on a task outside the queue, which goes to "Чака Йоан". The
+// smoke check asks this way on the merged task when its deploy does not come (INV-99 К5).
+async function linearAsk(issueKey, body) {
+  const who = await yoanMention();
+  try {
+    await setState(issueKey, 'Чака Йоан');
+  } catch (error) {
+    log(`linear: ${error.message.slice(0, 300)}`);
+  }
+  await comment(issueKey, `${who ? `${who} ` : ''}${body}`);
 }
 
 // A task without criteria never entered the queue, so the ledger keeps no step for it: Yoan's fix is to add the
@@ -1887,9 +2023,7 @@ async function main() {
     }
     if (body.length > LINEAR_COMMENT_LIMIT) console.log(`the body has ${body.length} characters; Linear gets the first ${LINEAR_COMMENT_LIMIT} (INV-96): put the rest in GitHub and link it`);
     if (sub === 'ask') {
-      const who = await yoanMention();
-      await setState(issueKey, 'Чака Йоан');
-      await comment(issueKey, `${who ? `${who} ` : ''}${body}`);
+      await linearAsk(issueKey, body);
     } else {
       await comment(issueKey, body);
     }
