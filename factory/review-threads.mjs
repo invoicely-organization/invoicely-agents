@@ -1,3 +1,4 @@
+import { parseFinding, scoreText } from './review-score.mjs';
 // The review's notes in GitHub (INV-102): every note of the reviewer gets the implementer's answer as the bot's reply in
 // its thread, a fixed one is resolved, a wrong fix is reopened, and at PASS the rest is closed, the warnings become a
 // Linear task and the bot's last comment on the PR is the summary. Pure functions, apart from readThreads and
@@ -42,24 +43,13 @@ export async function readThreads({ graphql, owner, repo, number, log = () => {}
   }
 }
 
-// A finding line of the review's text: "- critical path/to/file.ts:12 - ...".
-const FINDING = /^\s*-\s+(blocking|critical|warning|info)\b\s*(.*)$/i;
-const WHERE = /^([^\s:]+):(\d+)\s+[-–]\s+(.+)$/;
-
+// The findings of the review's text ("- critical path/to/file.ts:12 - ..."), each with its level by today's names.
 function findings(reviewText) {
   const out = [];
   for (const raw of String(reviewText ?? '').split('\n')) {
-    const match = FINDING.exec(raw);
-    if (!match) continue;
-    const [, severity, rest] = match;
-    const where = WHERE.exec(rest.trim());
-    out.push({
-      severity: severity.toLowerCase(),
-      path: where ? where[1] : null,
-      line: where ? Number(where[2]) : null,
-      text: where ? where[3].trim() : rest.trim(),
-      raw: raw.trim().replace(/^-\s+/, ''),
-    });
+    const found = parseFinding(raw);
+    if (!found) continue;
+    out.push({ severity: found.level, path: found.path, line: found.line, text: found.text, raw: raw.trim().replace(/^-\s+/, '') });
   }
   return out;
 }
@@ -178,9 +168,9 @@ export function tally({ threads = [], bot = BOT }) {
   return { fixed, rejected };
 }
 
-// The "- warning …" findings of the review's text: { path, line, text } each.
+// The nits of the review's text ("- nit …", "- nit-now …"; "- warning …" in older reviews): { path, line, text } each.
 export function reviewWarnings(reviewText) {
-  return findings(reviewText).filter((f) => f.severity === 'warning').map(({ path, line, text }) => ({ path, line, text }));
+  return findings(reviewText).filter((f) => f.severity === 'nit' || f.severity === 'nitNow').map(({ path, line, text }) => ({ path, line, text }));
 }
 
 const sentence = (text) => String(text ?? '').trim().replace(/[.。]+$/, '');
@@ -209,8 +199,8 @@ export function debtIssue({ issue, pr, warnings = [], projectId = null }) {
 }
 
 // The bot's last comment on the PR before the merge ("Какво правим" т. 5).
-export function summaryComment({ rounds, fixed, rejected, warnings, debt = null }) {
-  return `Ревю: ${rounds} кръга. Бележки: ${fixed} поправени, ${rejected} отхвърлени с причина, ${warnings} предупреждения${debt ? ` в ${debt}` : ''}. Слива: ${MERGED_BY}.`;
+export function summaryComment({ rounds, fixed, rejected, warnings, debt = null, score = null }) {
+  return `Ревю: ${score === null ? '' : `оценка ${scoreText(score)}, `}${rounds} кръга. Бележки: ${fixed} поправени, ${rejected} отхвърлени с причина, ${warnings} дребни (nit)${debt ? ` в ${debt}` : ''}. Слива: ${MERGED_BY}.`;
 }
 
 // At PASS every open thread is closed with "Прието при PASS"; the summary comes last (К5, К7).

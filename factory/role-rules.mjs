@@ -56,7 +56,7 @@ export function prRoleSection(role) {
     '<details>',
     `<summary>Правила на ролята: ${role}</summary>`,
     '',
-    `Задачата е с етикет \`${role}\`. PR-ът пипа само ${boundsText(role)}; файл извън тях е "critical". \`packages/shared/**\` се сменя само в задача за договор.`,
+    `Задачата е с етикет \`${role}\`. PR-ът пипа само ${boundsText(role)}; файл от другата страна (web в backend задача, api в frontend задача) е "critical". Промяна в \`packages/shared/**\` извън задача за договор е "nit": да е нужна и да е пуснат \`pnpm contract:build\`.`,
     '',
     rules.trim(),
     '',
@@ -74,9 +74,11 @@ export function outOfBounds(role, files) {
     .filter((file) => !bounds.some((b) => inside(file, b)))
     .map((file) => ({
       file,
-      severity: 'critical',
+      // The other side's code (web in a backend task, api in a frontend one) is critical; a change of the contract is
+      // a nit to look at, since an api task often has to add an error code to it.
+      severity: file.startsWith(CONTRACT) ? 'nit' : 'critical',
       message: file.startsWith(CONTRACT)
-        ? 'договорът се сменя само в задача за договор'
+        ? 'договорът е сменен извън задача за договор: провери, че е нужно и че е пуснат pnpm contract:build'
         : `файлът е извън границите на ролята ${role}: позволени са само ${boundsText(role)}`,
     }));
 }

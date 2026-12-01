@@ -46,7 +46,7 @@ import {
   ANSWER_POLL_MS, answerFirst, blockBody, budgetAnswer, budgetStep, conflictStep, conflictTurn, deletedConflictNote, freshConflictMessage, guardMessage, interruptedItem, RESTART_WAIT_MS, restartStep, classify, entryCosts, fillTemplate, findingLines, isReviewCheck, LINEAR_COMMENT_LIMIT, limitWaitEntry, linearText,
   MAX_CONFLICT_TRIES, maxSessionsOf, mergedStep, minutesBetween, newQueueEntry, parseOutcome, parseResult, prReportBody, questionStep, redCiStep, replaceDoneSection, retryAt, reviewDecision,
   reviewQuestionStep, reviewStuckStep, reviewText, roundStep, runnableBatch, servicePlist, sessionArgs, sessionFiles, sessionModel, sessionsLine, statusAction,
-  statusLines, stoppedTaskPlan, summaryBody, taskCost, testConflictStep, transcriptFile, unreadableResult,
+  statusLines, stoppedTaskPlan, summaryBody, taskCost, testConflictStep, transcriptFile, unreadableResult, wantsDebtTask,
 } from './lib.mjs';
 import { ciLog } from './ci-log.mjs';
 import {
@@ -869,12 +869,14 @@ async function closeReview(task, d, number) {
     const tools = threadTools(task, number);
     const threads = await readThreads(tools);
     const warnings = reviewWarnings(reviewText(d.reviewEntry?.body));
-    const debt = task.debtIssue ?? (await createDebtIssue(task, warnings));
+    // A task per review's leftover nits bred more of the same (01.12.2026: 188 -> 193 -> 197): off unless config.json
+    // says debtTasks: true. The nits stay written in the PR and are counted in the summary.
+    const debt = task.debtIssue ?? (wantsDebtTask(config) ? await createDebtIssue(task, warnings) : null);
     const counts = tally({ threads, bot: botLogin() });
     const rounds = readLedger().filter((e) => e.issue === task.issue && e.status === 'review' && (!task.since || Date.parse(e.ended) >= Date.parse(task.since))).length;
     const summary = summaryComment({
       rounds: Math.max(rounds, 1), fixed: counts.fixed + (task.textTally?.fixed ?? 0), rejected: counts.rejected + (task.textTally?.rejected ?? 0),
-      warnings: warnings.length, debt,
+      warnings: warnings.length, debt, score: d.reviewEntry?.marker?.score ?? null,
     });
     await runThreadActions({ ...tools, actions: passActions({ threads, summary }) });
     updateItem(task.issue, { passSummarySha: d.sha });
