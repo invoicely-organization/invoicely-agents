@@ -13,6 +13,28 @@ export function mergeInProgress(wt) {
   return fs.existsSync(path.resolve(wt, git(wt, ['rev-parse', '--git-dir']), 'MERGE_HEAD'));
 }
 
+// origin/main has a commit that is not in the copy's HEAD (INV-191 К4, К8). With `env` the copy fetches origin first
+// (the bot's credentials); without it, origin/main is as the last fetch left it.
+export function mainAhead(wt, env = null) {
+  if (env) execFileSync('git', ['fetch', '-q', 'origin'], { cwd: wt, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  return gitRun(wt, ['merge-base', '--is-ancestor', 'origin/main', 'HEAD']).code !== 0;
+}
+
+// Fetches origin and merges origin/main into the copy, without the repo's hooks (INV-191 Какво правим 2). On a
+// conflict the merge stays open and the unmerged files are given, for the conflict path of INV-186/187 (К7).
+export function mergeOriginMain(wt, env = process.env) {
+  const run = (args) => execFileSync('git', args, { cwd: wt, env, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 });
+  run(['fetch', '-q', 'origin']);
+  try {
+    run(['-c', 'core.hooksPath=/dev/null', 'merge', '-q', '--no-edit', 'origin/main']);
+    return { merged: true };
+  } catch {
+    const conflicts = unmergedFiles(wt);
+    if (conflicts.length) return { conflicts };
+    throw new Error('git merge origin/main failed without conflicts');
+  }
+}
+
 // Files git still marks as conflicted.
 export function unmergedFiles(wt) {
   return [...new Set(git(wt, ['diff', '--name-only', '--diff-filter=U']).split('\n').filter(Boolean))];

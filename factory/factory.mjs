@@ -33,7 +33,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { conflictDetails, conflictOwners, conflictSides, mergeInProgress, openConflicts, policyViolations, settleConflicts, unmergedFiles } from './git-check.mjs';
+import { conflictDetails, conflictOwners, conflictSides, mainAhead, mergeInProgress, mergeOriginMain, openConflicts, policyViolations, settleConflicts, unmergedFiles } from './git-check.mjs';
 import { appSettings, installationToken, sessionEnv, writeGhConfig } from './github-app.mjs';
 import { documentsBlock, linearDocument, linearGlossary, prDocumentsSection, selfDecideMessage, sessionGate, SOURCE_DOCUMENTS, taskDocuments } from './documents.mjs';
 import { cleanupSummary, oldLogs, parseWorktrees, planCleanup } from './janitor.mjs';
@@ -42,7 +42,7 @@ import { allPages, answerAfter, planFromReady } from './linear-sync.mjs';
 import { boundsFindings, outOfBounds, prRoleSection, roleGate, rolePrompt } from './role-rules.mjs';
 import {
   ANSWER_POLL_MS, answerFirst, blockBody, budgetAnswer, budgetStep, conflictStep, conflictTurn, deletedConflictNote, freshConflictMessage, guardMessage, interruptedItem, RESTART_WAIT_MS, restartStep, classify, entryCosts, fillTemplate, findingLines, isReviewCheck, LINEAR_COMMENT_LIMIT, limitWaitEntry, linearText,
-  MAX_CONFLICT_TRIES, maxSessionsOf, mergedStep, minutesBetween, newQueueEntry, parseOutcome, parseResult, prReportBody, questionStep, retryAt, reviewDecision,
+  MAX_CONFLICT_TRIES, maxSessionsOf, mergedStep, minutesBetween, newQueueEntry, parseOutcome, parseResult, prReportBody, questionStep, redCiStep, replaceDoneSection, retryAt, reviewDecision,
   reviewQuestionStep, reviewStuckStep, reviewText, roundStep, runnableBatch, servicePlist, sessionArgs, sessionModel, sessionsLine, statusAction,
   statusLines, stoppedTaskPlan, summaryBody, taskCost, testConflictStep, transcriptFile,
 } from './lib.mjs';
@@ -754,6 +754,9 @@ async function publish(task) {
   const wt = ensureWorktree(task);
   const sha = await push(task, wt);
   const pr = task.pr ?? (await existingPr(task)) ?? (await openPr(task, task.report));
+  // The reviewer reads the summary from the description: after a fix round "Какво е направено" is the round's report,
+  // also when the round changed no file; an empty report leaves the description as it is (INV-191 К1-К3).
+  if (task.pr && task.fixReport) await editPrBody({ ...task, pr }, (body) => replaceDoneSection(body, task.fixReport));
   updateItem(task.issue, {
     stage: 'review', pr, pushedSha: sha, reviewSince: new Date().toISOString(), reviewReruns: undefined, rerunAt: undefined, stuckReruns: undefined,
     // No new commit since the last review (the implementer changed nothing after an answer or a finding): the review
@@ -974,7 +977,7 @@ async function fixRound(task, { review = null, failed = [], conflict = null, che
   const message = notes.length ? `${withNote}\n\n${notesBlock(notes)}` : withNote;
   updateItem(task.issue, {
     stage: 'fix', round, message, reviewReruns: undefined, waitUntil: undefined, limitWaits: undefined,
-    notes: notes.length ? notes : undefined, noteReports: undefined,
+    notes: notes.length ? notes : undefined, noteReports: undefined, mainMergedForRed: undefined,
   });
   log(`${task.issue}: fix round ${round}${review ? ` (review, ${notes.length} note(s))` : ''}${failed.length ? ` (${failed.join(', ')})` : ''}${conflict ? ' (conflict with main)' : ''}`);
 }
@@ -983,15 +986,8 @@ async function fixRound(task, { review = null, failed = [], conflict = null, che
 // the merge stays open with git's conflict markers and the implementer resolves them in a fix round.
 async function mergeMain(task) {
   const wt = ensureWorktree(task);
-  const env = await botEnv();
-  git(wt, ['fetch', '-q', 'origin'], env);
-  try {
-    git(wt, [...NO_HOOKS, 'merge', '-q', '--no-edit', 'origin/main'], env);
-  } catch {
-    const conflicts = unmergedFiles(wt);
-    if (conflicts.length) return { conflicts };
-    throw new Error('git merge origin/main failed without conflicts');
-  }
+  const merged = mergeOriginMain(wt, await botEnv());
+  if (!merged.merged) return merged;
   const sha = await push(task, wt);
   updateItem(task.issue, { pushedSha: sha, reviewSince: new Date().toISOString() });
   return { merged: true };
@@ -1090,8 +1086,24 @@ async function processReview(task) {
       return undefined;
     case 'question':
       return reviewerQuestion(task, d.text, reviewCheck);
-    case 'fix':
-      return fixRound(task, { review: d.review ?? null, failed: d.failed ?? [], checks, cwd });
+    case 'fix': {
+      // A red check on a branch behind main meets the current main first: GitHub reruns a job on the PR's old merge
+      // with main, so a fix already in main shows only after a new push (INV-191 К4). Not a fix round (К5); still red
+      // after it, the fix round starts (К6); nothing new in main, it starts at once (К8).
+      const failed = d.failed ?? [];
+      const merged = Boolean(task.mainMergedForRed);
+      const ahead = failed.length > 0 && !merged && mainAhead(ensureWorktree(task), await botEnv());
+      const step = redCiStep({ issue: task.issue, failed, mainAhead: ahead, merged });
+      if (step.action === 'merge-main') {
+        const result = await mergeMain(task);
+        // A conflict goes the conflicts' way, as for a PR in conflict with main (К7).
+        if (!result.merged) return routeConflicts(task, ensureWorktree(task), result.conflicts);
+        updateItem(task.issue, step.set);
+        log(step.line);
+        return undefined;
+      }
+      return fixRound(task, { review: d.review ?? null, failed, checks, cwd });
+    }
     case 'merge':
       // The agents' whole report goes to the PR first (К10).
       await postReport(task);
@@ -1451,13 +1463,15 @@ async function addToPrBody(item, section) {
   return editPrBody(item, (body) => `${body}\n\n${section}\n`);
 }
 
-// The PR's description changed by `change(body)`; false when GitHub refused it.
+// The PR's description changed by `change(body)`; false when GitHub refused it. A change that gives null edits nothing.
 async function editPrBody(item, change) {
   try {
     const cwd = repoDir(item);
     const body = await gh(['pr', 'view', item.pr, '--json', 'body', '-q', '.body'], { cwd });
+    const next = change(body);
+    if (next == null) return true;
     const file = path.join(os.tmpdir(), `invoicely-pr-${item.issue}-answer.md`);
-    fs.writeFileSync(file, change(body));
+    fs.writeFileSync(file, next);
     try {
       await gh(['pr', 'edit', item.pr, '--body-file', file], { asBot: true, cwd });
     } finally {

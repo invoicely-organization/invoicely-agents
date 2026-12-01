@@ -525,6 +525,36 @@ export function reviewDecision({ task, view, checks, reviews, now = Date.now(), 
   return { action: 'merge', sha: view.headRefOid, reviewEntry: review };
 }
 
+// --- The last fix round in the PR (INV-191) ---
+
+const DONE_HEADING = '## Какво е направено';
+const TESTS_HEADING = '## Тестове (test-author)';
+
+// The PR description with the section "## Какво е направено" (down to the runner's next heading, "## Тестове
+// (test-author)") holding `report`, as openPr writes it; the rest byte for byte as it was (К1). null when there is
+// nothing to write: an empty report (К3) or a description without the section. null: the description is not edited.
+export function replaceDoneSection(body, report) {
+  const text = String(report ?? '').trim();
+  const prBody = String(body ?? '');
+  if (!text) return null;
+  const head = `${DONE_HEADING}\n`;
+  // The heading on a line of its own: "## Какво е направено досега" in a document is not the section.
+  let start = prBody.startsWith(head) ? 0 : prBody.indexOf(`\n${head}`);
+  if (start === -1) return null;
+  if (!prBody.startsWith(head)) start += 1;
+  const end = prBody.indexOf(`\n${TESTS_HEADING}`, start + head.length - 1);
+  if (end === -1) return null;
+  return `${prBody.slice(0, start)}${DONE_HEADING}\n\n${text}\n${prBody.slice(end)}`;
+}
+
+// What the runner does with a fix decision of reviewDecision (К4, К6, К8): a red check while main has a commit the
+// branch lacks merges main first, once per red check (`merged`: main was merged in for it already); the merge is not a
+// fix round, so `set` never holds `round` (К5).
+export function redCiStep({ issue, failed = [], mainAhead, merged = false }) {
+  if (!failed?.length || !mainAhead || merged) return { action: 'fix' };
+  return { action: 'merge-main', line: `${issue}: main merged in before a fix round (${failed.join(', ')})`, set: { mainMergedForRed: true } };
+}
+
 // --- Money ---
 
 // Claude's total_cost_usd is what the whole session has cost so far, also after --resume. So the entry of a resumed
