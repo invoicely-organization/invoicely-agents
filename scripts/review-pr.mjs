@@ -113,6 +113,12 @@ export function reviewBody({ verdict, text, costUsd, sha, score = null, counts =
   ].join('\n');
 }
 
+// The arguments of the reviewer's Claude. The prompt is not among them: it is written to stdin (see main).
+export function reviewerArgs({ agents, checkout, budget }) {
+  return ['-p', '--plugin-dir', path.resolve(agents), '--agent', 'invoicely-agents:reviewer', '--add-dir', checkout,
+    '--output-format', 'json', '--max-budget-usd', String(budget), '--allowedTools', 'Read', 'Grep', 'Glob'];
+}
+
 const summary = (text) => process.env.GITHUB_STEP_SUMMARY && fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${text}\n`);
 const sh = (cmd, args) => execFileSync(cmd, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
 
@@ -152,14 +158,17 @@ function main([pr, baseSha, headArg]) {
     ...(threads.length ? [threadsSection(threads)] : []),
     'Start with the line "Verdict: PASS", "Verdict: FAIL" or "Verdict: QUESTION", in the format of your instructions, findings in Bulgarian.',
   ].join('\n\n');
-  const run = spawnSync('claude', ['-p', prompt, '--plugin-dir', path.resolve(agents), '--agent', 'invoicely-agents:reviewer', '--add-dir', checkout,
-    '--output-format', 'json', '--max-budget-usd', process.env.REVIEW_BUDGET_USD || '3', '--allowedTools', 'Read', 'Grep', 'Glob'],
-  { cwd: dir, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  // The prompt goes in through stdin, never as an argument: Linux refuses one argument over 128 KB (E2BIG), and a PR
+  // description with its documents plus the earlier threads passes that; the job then died in 2 seconds with an
+  // empty "Ревюто не завърши" (invoicely #40 and #37, 01.12.2026).
+  const run = spawnSync('claude', reviewerArgs({ agents, checkout, budget: process.env.REVIEW_BUDGET_USD || '3' }),
+    { cwd: dir, input: prompt, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   let result = {};
   try {
     result = JSON.parse(run.stdout.trim().split('\n').pop());
   } catch {
-    result = { result: `${run.stdout ?? ''}\n${run.stderr ?? ''}`.trim(), is_error: true };
+    // A Claude that did not start says why (run.error), so the review's text names the cause.
+    result = { result: `${run.error ? `claude did not start: ${run.error.message}\n` : ''}${run.stdout ?? ''}\n${run.stderr ?? ''}`.trim(), is_error: true };
   }
   const text = String(result.result ?? '');
   // The reviewer names the findings; the verdict and the score follow from them (factory/review-score.mjs).
