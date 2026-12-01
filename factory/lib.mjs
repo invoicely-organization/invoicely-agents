@@ -305,6 +305,103 @@ export function fixMessage({ round, maxRounds, review, failed = [], conflict = n
   ].join('\n\n');
 }
 
+// --- A conflict with main after a session (INV-186) ---
+
+// The conflict messages the same session gets before the runner merges main again and starts a new session.
+export const MAX_CONFLICT_TRIES = 3;
+
+// The message about the conflict only (К1): nothing about putting files back, which would undo the merge.
+export function conflictMessage(files) {
+  return [
+    `The merge of main into your branch still has conflicts in: ${files.join(', ')}.`,
+    'Resolve them in the content of each file: keep both sides\' changes, and remove every conflict marker line (lines starting with <<<<<<<, ======= or >>>>>>>).',
+    'Do not revert or remove other files, and do not run git commands: the runner marks the files resolved and commits the merge.',
+    'Then run the tests and finish the same instructions, ending with the RESULT line.',
+  ].join(' ');
+}
+
+// The message for files outside the role, as guardFailed has always given it.
+export function violationMessage(violations) {
+  return `The runner's check of your changes found files outside your role: ${violations.join('; ')}. Put them back as they were (git checkout or delete new files) and finish the same instructions without them, ending with the RESULT line.`;
+}
+
+// What the same session gets after a step: the files outside the role as today, and the conflict as its own sentence
+// (К1, К4).
+export function guardMessage({ violations = [], conflicts = [] }) {
+  return [
+    ...(violations.length ? [violationMessage(violations)] : []),
+    ...(conflicts.length ? [conflictMessage(conflicts)] : []),
+  ].join('\n\n');
+}
+
+// Each side of a file is cut at this length, so that the message stays within what a command line takes.
+const SIDE_LIMIT = 60000;
+const side = (text) => (text.length <= SIDE_LIMIT ? text : `${text.slice(0, SIDE_LIMIT)}\n[... cut at ${SIDE_LIMIT} characters]`);
+
+// The new implementer session's message: both versions of every file in conflict (К2).
+export function freshConflictMessage(sides) {
+  return [
+    'The runner merged main into your branch, and git left conflicts it did not resolve. An earlier session could not resolve them in three tries; you start fresh.',
+    `Files in conflict: ${sides.map((s) => s.file).join(', ')}. For each one, both versions follow: as on your branch and as in main.`,
+    ...sides.map((s) => [
+      `### ${s.file}`,
+      `On your branch (git show :2:${s.file}):\n\n\`\`\`\n${side(s.branch)}\n\`\`\``,
+      `In main (git show :3:${s.file}):\n\n\`\`\`\n${side(s.main)}\n\`\`\``,
+    ].join('\n\n')),
+    'Write each file so that both sides\' changes stay, with no conflict marker line (lines starting with <<<<<<<, ======= or >>>>>>>). Do not revert or remove other files, and do not run git commands: the runner marks the files resolved and commits the merge.',
+    'Run the tests, and end with what you changed (in Bulgarian, at most 5 lines) and RESULT: DONE.',
+  ].join('\n\n');
+}
+
+// What the runner does with a conflict still unresolved after a session. tries: the conflict messages already sent to
+// the same session; fresh: the session was the new one started after the runner merged main again.
+//   { action: 'retry', message }  the same session again (К1);
+//   { action: 'fresh', message }  a new implementer session with both versions (К2);
+//   { action: 'ask', body }       a БЛОК for Yoan with the PR link (К3).
+export function conflictStep({ files, tries, fresh = false, sides = [], pr, mention = '' }) {
+  if (fresh) {
+    const lines = [
+      `${mention ? `${mention} ` : ''}**БЛОК: конфликт с main в ${clip(files.join(', '), 400)}.**`,
+      '**Предлагам:** реши конфликта в PR-а и пиши тук "продължи", или пиши как да се слеят двете страни.',
+      '**Без отговор:** PR-ът остава отворен и не се слива.',
+      pr ? `PR: ${pr}` : 'Отговори тук с "продължи" или с друго.',
+    ];
+    return { action: 'ask', body: linearText(lines.join('\n')) };
+  }
+  if (tries < MAX_CONFLICT_TRIES) return { action: 'retry', message: conflictMessage(files) };
+  return { action: 'fresh', message: freshConflictMessage(sides) };
+}
+
+// --- The runner's restart for new code (INV-186) ---
+
+// The longest the runner waits for running sessions before it stops them and restarts (К5).
+export const RESTART_WAIT_MS = 5 * 60 * 1000;
+
+// What runQueue does when factory/ changed in main: wantedSince is when it saw the change (null: no change).
+export function restartStep({ wantedSince, now, running }) {
+  if (wantedSince == null) return { action: 'run' };
+  const waited = new Date(now).getTime() - new Date(wantedSince).getTime();
+  if (running > 0 && waited < RESTART_WAIT_MS) return { action: 'drain' };
+  return { action: 'restart', stop: running, ...(running > 0 ? { line: `restart: ${running} sessions stopped after 5 min` } : {}) };
+}
+
+// The queue item of a session stopped for the restart: the same step and sessions, resumed with `message` (К6).
+export function interruptedItem(item, message) {
+  return { ...item, message };
+}
+
+// --- Yoan's answers (INV-186) ---
+
+// The runner reads the answers from Linear at least this often, whatever runs (К8).
+export const ANSWER_POLL_MS = 60 * 1000;
+
+// The queue with the answered task first, marked to start before the others as soon as a place frees (К8).
+export function answerFirst(queue, issue) {
+  const item = queue.find((t) => t.issue === issue);
+  if (!item) return queue;
+  return [{ ...item, resumeNow: true }, ...queue.filter((t) => t !== item)];
+}
+
 // What the runner does with a PR that waits for its review, from what GitHub shows now. Pure, so it can be tested.
 // task: the queue item (pushedSha, reviewSince, rerunAt, reviewReruns, waitUntil, limitWaits, needsReviewRerun).
 // view: gh pr view (state, headRefOid, mergeable). checks: gh pr checks, or null when GitHub did not answer.
@@ -418,14 +515,16 @@ export function maxSessionsOf(config) {
 // sessions in all, and none before the shared Claude limit resets (limitUntil, ms or Date). Taken in turn: the scan
 // starts after the last running task in the queue and wraps around, so a task that just ended a step lets the waiting
 // ones go first (К1: the fourth task starts as soon as one ends). With nothing running it starts at the head, as
-// nextRunnable does. Returned in queue order.
+// nextRunnable does. A task to go on at once (resumeNow: Yoan's answer, INV-186 К8) is taken before the turn. Returned
+// in queue order.
 export function runnableBatch(queue, { now = new Date(), running = new Set(), max = DEFAULT_MAX_SESSIONS, limitUntil = 0 } = {}) {
   if (now.getTime() < new Date(limitUntil || 0).getTime()) return [];
   const room = max - running.size;
   const after = queue.reduce((at, t, i) => (running.has(t.issue) ? i + 1 : at), 0);
   const taken = new Set(running);
   const picked = new Set();
-  for (const t of [...queue.slice(after), ...queue.slice(0, after)]) {
+  const turn = [...queue.slice(after), ...queue.slice(0, after)];
+  for (const t of [...turn.filter((t) => t.resumeNow), ...turn.filter((t) => !t.resumeNow)]) {
     if (picked.size >= room) break;
     if (taken.has(t.issue) || !isRunnable(t, now)) continue;
     taken.add(t.issue);
