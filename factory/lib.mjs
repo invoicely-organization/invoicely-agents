@@ -63,18 +63,40 @@ export function transcriptFile(home, cwd, id) {
 
 // The JSON result of `claude -p --output-format json`; plain text when Claude stopped before it.
 export function parseResult(stdout) {
+  const json = resultLine(stdout);
+  if (json) return { text: String(json.result ?? ''), isError: Boolean(json.is_error), sessionId: json.session_id ?? null, costUsd: json.total_cost_usd ?? null, turns: json.num_turns ?? null };
+  return { text: stdout ?? '', isError: true, sessionId: null, costUsd: null, turns: null };
+}
+
+// The last line of the output that is the JSON result, or null.
+function resultLine(stdout) {
   const lines = (stdout ?? '').trim().split('\n').reverse();
   for (const line of lines) {
     try {
       const json = JSON.parse(line);
-      if (json && typeof json === 'object' && 'result' in json) {
-        return { text: String(json.result ?? ''), isError: Boolean(json.is_error), sessionId: json.session_id ?? null, costUsd: json.total_cost_usd ?? null, turns: json.num_turns ?? null };
-      }
+      if (json && typeof json === 'object' && 'result' in json) return json;
     } catch {
       // not JSON, keep looking
     }
   }
-  return { text: stdout ?? '', isError: true, sessionId: null, costUsd: null, turns: null };
+  return null;
+}
+
+// The two files of a session in the logs folder, named as the log always was: task, role, start time (INV-195 К3).
+export function sessionFiles({ logsDir, issue, role, started }) {
+  const base = `${logsDir.replace(/\/+$/, '')}/${issue}-${role}-${started.toISOString().replace(/[:.]/g, '-')}`;
+  return { resultFile: `${base}.result.json`, logFile: `${base}.log` };
+}
+
+export const UNREADABLE_MESSAGE = 'You were interrupted: the runner could not read the result of your session (its output was cut off). Your work is kept; do not redo it. Write your final message again, the report and the RESULT line.';
+
+// A session that exited with 0 but left no readable JSON result (INV-195): its output was cut, not its work. The same
+// session is resumed once (К4); when the resumed one is unreadable too, it is an error as before (К5). null: settled as
+// today (a readable result, or an exit code other than 0).
+export function unreadableResult({ code, stdout, bytes, tries = 0 }) {
+  if (code !== 0 || resultLine(stdout)) return null;
+  if (tries >= 1) return { action: 'error' };
+  return { action: 'resume', entry: { status: 'unreadable_result', bytes }, message: UNREADABLE_MESSAGE };
 }
 
 // Every session ends its last message with one line "RESULT: <kind>"; what comes before it is the report.

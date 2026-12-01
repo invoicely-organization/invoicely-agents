@@ -84,10 +84,10 @@ export function parseWorktrees(porcelain) {
   return list;
 }
 
-// Logs older than the cut-off go; the runner's own logs (runner.log, queue.log) stay.
+// Logs and session result files (INV-195) older than the cut-off go; the runner's own logs (runner.log, queue.log) stay.
 export function oldLogs(files, now, days = 30) {
   const cutoff = now.getTime() - days * 24 * 60 * 60 * 1000;
-  return files.filter((f) => /^INV-\d+-.*\.log$/.test(f.name) && f.mtimeMs < cutoff).map((f) => f.name);
+  return files.filter((f) => /^INV-\d+-.*\.(log|result\.json)$/.test(f.name) && f.mtimeMs < cutoff).map((f) => f.name);
 }
 
 // One line for the night report.
