@@ -1,6 +1,10 @@
 # invoicely-agents
 
-The agents, hooks, review workflow and runner that build Invoicely. How we work is the Linear document "Процесът" (project M0); the map and the rules for Claude are in `CLAUDE.md`; the idea is in `HANDOFF.md`.
+> **Since 07.12.2026 the runner is stopped** (Yoan's decision): the launchd service is disabled and tasks are built in
+> Claude Code sessions in `invoicely`, by its `CLAUDE.md`. What this repo still does (the review job in CI, the skill
+> `bg-vat`, the refresh of the knowledge folder) is in `CLAUDE.md`; the runner's parts below are kept as they were.
+
+The agents, hooks, review workflow and runner that built Invoicely until 07.12.2026. How we work now is in the `CLAUDE.md` of `invoicely`; what this repo still does is in its own `CLAUDE.md`; the runner's idea is in `HANDOFF.md`.
 
 ## The process (INV-64)
 
