@@ -15,7 +15,8 @@
 - Runner-ът (`factory/`): launchd услугата `com.invoicely.runner` е изключена, plist-ът е в
   `~/.invoicely/com.invoicely.runner.plist.disabled`.
 - Агентите test-author и implementer и hook-овете в `hooks/`: бяха за runner-а и не се зареждат в сесиите.
-  design-reviewer е преместен в `invoicely/.claude/agents/`.
+  design-reviewer, който сесиите ползват, е в `invoicely/.claude/agents/`; `agents/design-reviewer.md` тук е
+  копието на runner-а и остава само заради тестовете му.
 
 ## Правила
 
