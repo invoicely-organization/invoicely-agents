@@ -1,4 +1,4 @@
-# Invoicely agents: what is still in use
+# Invoicely agents: какво още се ползва
 
 От 07.12.2026 runner-ът е спрян (решение на Йоан). Задачите се правят в сесия на Claude Code в `~/projects/invoicely`
 по неговия `CLAUDE.md`: там са източниците, кой източник печели и редът на работа.
@@ -22,6 +22,6 @@
 
 - С Йоан: български, кратко и точно, без em dash и стрелки, само прави кавички (").
 - Тайните в `~/.invoicely` (`.env`, `github-app.pem`, `cache/`, `gh-bot/`, `originals/`): не ги чети и не ги показвай.
-- Никакъв push в main, force push или пропускане на hook-овете. Промяна влиза само през PR; сливане при зелен CI и
+- Никакъв push в main, force push или пропускане на git hooks (`--no-verify`). Промяна влиза само през PR; сливане при зелен CI и
   ревю PASS на последния commit.
 - Промени в `.github/workflows` се пушват от акаунта на Йоан.
