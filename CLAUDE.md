@@ -1,37 +1,24 @@
-# Invoicely: картата и правилата за Claude
+# Invoicely agents: what is still in use
 
-Идеята е в `HANDOFF.md`. Процесът е документът "Процесът" в Linear (проект M0). Текущото състояние е в Linear (team INV).
+От 07.12.2026 runner-ът е спрян (решение на Йоан). Задачите се правят в сесия на Claude Code в `~/projects/invoicely`
+по неговия `CLAUDE.md`: там са източниците, кой източник печели и редът на работа.
 
-## Папките
+## Какво от това repo се ползва
 
-- `~/projects/invoicely`: продуктът (публичен). Основното копие стои на main; в него не се работи.
-- `~/projects/invoicely-agents`: агентите, hooks, review workflow-ът и runner-ът `factory/` (публичен). Основното копие стои на main: от него върви runner-ът и се обновява сам.
-- `.claude/worktrees/<клон>` във всяко от двете repo-та: копията на задачите (в .gitignore). Прави ги runner-ът и ги маха след сливане.
-- `~/.invoicely`: състоянието на runner-а: опашка, дневник, логове, текстът на задачите (`briefs/`), копието на плъгина (`plugin/`). Тайните са в `.env`, `github-app.pem`, `cache/`, `gh-bot/` и `originals/`: не ги чети и не ги показвай.
-- В `~/projects` има само `invoicely` и `invoicely-agents`. Нова папка там само със задача в Linear, която казва защо.
+- Ревюто в CI на всеки PR в `invoicely`: `.github/workflows/review.yml`, `scripts/review-pr.mjs`, `agents/reviewer.md`
+  и skill-ът `skills/bg-vat/`. Промяна тук сменя ревюто на всички PR-и.
+- `skills/bg-vat/`: правилата за ДДС; сесиите в `invoicely` го четат оттук.
+- `node factory/factory.mjs knowledge`: обновява копието на документите от Linear в `~/projects/invoicely-knowledge`.
 
-## Процесът накратко
+## Какво е спряно
 
-1. Йоан пише задача по шаблона "Таск" (Какво, Как проверявам, Agent notes) и я мести в Ready.
-2. Runner-ът: test-author пише тестовете, implementer пише кода в отделна сесия, runner-ът отваря PR към main като бота. При задача с етикет `frontend` преди PR-а design-reviewer сверява екрана с прототипа от папката със знанието (до 2 дизайн кръга при implementer; не чака Йоан).
-3. Job-ът review в CI (агентът reviewer) пише GitHub review, inline където може. При забележки или червен CI implementer поправя в същия PR; след 3 кръга задачата отива в "Чака Йоан".
-4. Reviewer PASS и зелен CI: runner-ът слива и пише резюме в задачата. Задача с етикет `UI` отива в "Чака Йоан", другите в Done.
-
-- Етикет `invoicely-agents`: задачата е за repo-то на агентите; без него е за `invoicely`.
-- "Blocked by" в Linear: задачата тръгва, когато блокиращите я са Done.
-- Backlog или Canceled спира задачата.
-- Изчерпан лимит на Max не е грешка: стъпката чака подновяването и тръгва пак.
+- Runner-ът (`factory/`): launchd услугата `com.invoicely.runner` е изключена, plist-ът е в
+  `~/.invoicely/com.invoicely.runner.plist.disabled`.
+- Агентите test-author и implementer и hook-овете в `hooks/`: бяха за runner-а и не се зареждат в сесиите.
+  design-reviewer е преместен в `invoicely/.claude/agents/`.
 
 ## Правила
 
 - С Йоан: български, кратко и точно, без em dash и стрелки, само прави кавички (").
-- Пиши в Linear от името на приложението, не от акаунта на Йоан:
-  - въпрос: `node ~/projects/invoicely-agents/factory/factory.mjs linear ask <INV-xx> --body-file <файл>`, в три части (Чака / Какво да направиш, с предложен отговор / Ако не отговориш); задачата минава в "Чака Йоан" и идва известие;
-  - бележка: `... linear comment <INV-xx> --body-file <файл>`; статус: `... linear state <INV-xx> <статус>`.
-- Нова задача за самия процес се отваря само ако той спира продуктова задача.
-- Йоан не иска микромениджмънт: дребните решения ги взимаш сам и ги изброяваш в отчета; питаш само за продуктови решения, с предложен отговор.
-- Работиш във вградено копие (`claude -w` или EnterWorktree), не в основните копия.
-- Копията на задачите и опашката не се пипат на ръка (hook-ът copy-guard спира ръчните опити): `factory requeue <INV-xx>`, `factory pause --wait`, `factory resume`.
-- Никакъв push в main, force push или merge от теб: сливането е на runner-а. Промени в `.github/workflows` се пушват от акаунта на Йоан, защото ботът няма право.
-- Runner-ът е launchd услуга `com.invoicely.runner` (`factory status`, `factory service status`, лог в `~/.invoicely/logs/runner.log`). Взима задачите веднага; лимитът на Max е общ с интерактивната работа.
-- Ако си сесия на runner-а (test-author или implementer), следвай задачата и инструкциите си; правилата горе са за интерактивна работа.
+- Тайните в `~/.invoicely` (`.env`, `github-app.pem`, `cache/`, `gh-bot/`, `originals/`): не ги чети и не ги показвай.
+- Промени в `.github/workflows` се пушват от акаунта на Йоан.
