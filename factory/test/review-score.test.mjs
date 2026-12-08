@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { DIMENSIONS, REVIEW_SCORE, countFindings, dimensionScores, dimensionTable, findingComment, findingLevel, findingParts, parseFinding, reviewScore, scoredVerdict, scoreText } from '../review-score.mjs';
+import { DIMENSIONS, REVIEW_SCORE, countFindings, findingComment, findingLevel, findingParts, parseFinding, reviewScore, scoredVerdict, scoreText } from '../review-score.mjs';
 import { findingLines, nitsWereSentBack, reviewDecision, reviewMarker, wantsDebtTask } from '../lib.mjs';
 import { reviewWarnings } from '../review-threads.mjs';
 import { inlineComments, reviewBody, reviewerArgs } from '../../scripts/review-pr.mjs';
@@ -119,10 +119,21 @@ test('the next review with nits only passes with them, says so in its head line,
   const first = reviewOf(FOUR_NITS, { sha: 'h1' });
   const second = reviewOf(FOUR_NITS, { earlier: [first] });
   assert.deepEqual({ verdict: reviewMarker(second.body).verdict, score: reviewMarker(second.body).score }, { verdict: 'PASS', score: 0.8 });
-  assert.match(second.body.split('\n')[0], /Ревю: PASS · оценка 0,80 \(дребните бележки са приети след един кръг поправки\)/);
+  assert.equal(second.body.split('\n')[0], '## Ревю: PASS · оценка 0,80 · спиращи: 0, дребни: 4');
   const d = decide([first, second], 'pass');
   assert.equal(d.action, 'merge');
   assert.equal(d.sha, 'h2');
+});
+
+test('in the review job of CI nits never send a PR back: a first review with nits only passes, a critical still fails', () => {
+  const nits = scoredVerdict({ reviewerVerdict: 'PASS', text: FOUR_NITS, nitsStop: false });
+  assert.deepEqual({ verdict: nits.verdict, score: nits.score, nitsAccepted: nits.nitsAccepted }, { verdict: 'PASS', score: 0.8, nitsAccepted: false });
+  const nitNow = scoredVerdict({ reviewerVerdict: 'PASS', text: 'Findings\n- nit-now a.ts:1 - x\n- nit-now a.ts:2 - y\n- nit a.ts:3 - z', nitsStop: false });
+  assert.equal(nitNow.verdict, 'PASS');
+  const critical = scoredVerdict({ reviewerVerdict: 'PASS', text: 'Findings\n- critical [code-quality] a.ts:1 - повторение', nitsStop: false });
+  assert.equal(critical.verdict, 'FAIL');
+  const unmet = scoredVerdict({ reviewerVerdict: 'PASS', text: 'Criteria\nК3. Нещо - не - a.ts:1\n\nFindings\nnone', nitsStop: false });
+  assert.equal(unmet.verdict, 'FAIL');
 });
 
 test('what counts as "sent back for nits": the job\'s own earlier review of another commit, failed without a critical', () => {
@@ -210,29 +221,14 @@ test('a finding names its dimension in square brackets; the level, the place and
   assert.deepEqual(inlineComments('- critical [security] a.ts:4 - x', new Map([['a.ts', new Set([4])]])), [{ path: 'a.ts', line: 4, side: 'RIGHT', body: '**critical · security**: x' }]);
 });
 
-test('each dimension has its own score: 1 without findings, less by the weights of its own findings', () => {
-  const by = Object.fromEntries(dimensionScores(DIM_REVIEW).map((r) => [r.dimension, r]));
-  assert.equal(by.correctness.score, 1);
-  assert.equal(by.security.score, 0.5);
-  assert.equal(by.design.score, 0.85); // one nit-now and one nit
-  assert.equal(by['code-quality'].score, 0.95);
-  assert.deepEqual(by.design.counts, { critical: 0, nitNow: 1, nit: 1, suggestion: 0 });
-});
-
-test('the review body shows the six dimensions with score and findings under its head line', () => {
+test('the review body is the head line with the score and the counts, then the reviewer\'s text, without a table', () => {
   const s = scoredVerdict({ reviewerVerdict: 'FAIL', text: DIM_REVIEW });
   const body = reviewBody({ verdict: s.verdict, text: DIM_REVIEW, costUsd: 0.4, sha: 'abc', score: s.score, counts: s.counts });
   const lines = body.split('\n');
-  assert.match(lines[0], /^## Ревю: FAIL · оценка/);
-  assert.equal(lines[2], '| Измерение | Оценка | Бележки |');
-  assert.ok(body.includes('| Сигурност (security) | 0,50 | 1 critical |'));
-  assert.ok(body.includes('| Дизайн (design) | 0,85 | 1 nit-now, 1 nit |'));
-  assert.ok(body.includes('| Обхват (scope) | 1,00 | няма |'));
-  assert.equal(dimensionTable('Findings\nnone').split('\n').length, 8); // head, rule and the six rows
-  // what is in no dimension still shows: a finding without one, and the critical for a criterion marked "не"
-  assert.ok(body.includes('| Без измерение | 0,95 | 1 nit, 1 suggestion |'));
-  const unmet = 'Criteria\nК3. Нещо - не - a.ts:1\n\nFindings\nnone';
-  assert.ok(dimensionTable(unmet, { counts: scoredVerdict({ reviewerVerdict: 'PASS', text: unmet }).counts }).includes('| Без измерение | 0,50 | 1 critical |'));
+  assert.match(lines[0], /^## Ревю: FAIL · оценка \d,\d\d · спиращи: \d+, дребни: \d+$/);
+  assert.equal(lines[0].endsWith(`спиращи: ${s.counts.critical}, дребни: ${s.counts.nitNow + s.counts.nit}`), true);
+  assert.ok(!body.includes('| Измерение |'));
+  assert.equal(lines[2], DIM_REVIEW.split('\n')[0]);
   assert.deepEqual(countFindings(DIM_REVIEW, 'design'), { critical: 0, nitNow: 1, nit: 1, suggestion: 0 });
   // a review that did not finish has no table
   assert.ok(!reviewBody({ verdict: 'LIMIT', text: 'x', costUsd: 0, sha: 'abc' }).includes('Измерение'));
