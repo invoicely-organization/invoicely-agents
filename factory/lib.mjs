@@ -314,15 +314,6 @@ export function reviewOfHead(reviews, headSha, author = 'github-actions[bot]') {
   return ofHead.at(-1) ?? null;
 }
 
-// Whether an earlier review of this PR (of another commit than the head) already failed for nits only: then the nits
-// of the next review are accepted (review-score.mjs). Only reviews by the job's own account count.
-export function nitsWereSentBack(reviews, headSha, author = 'github-actions[bot]') {
-  return (reviews ?? [])
-    .filter((r) => r.user?.login === author)
-    .map((r) => reviewMarker(r.body))
-    .some((m) => m && m.sha !== headSha && m.verdict === 'FAIL' && m.score !== undefined && m.critical === 0);
-}
-
 // Whether the nits left at PASS become a Linear task "Дълг от ревюто". Off unless config.json says debtTasks: true:
 // a task per review's leftovers bred more of the same (01.12.2026: 188 -> 193 -> 197).
 export const wantsDebtTask = (config) => config?.debtTasks === true;
@@ -563,8 +554,8 @@ export function reviewDecision({ task, view, checks, reviews, now = Date.now(), 
   if (verdict === 'ERROR') return rerunOnce('ревюто не завърши');
   const text = reviewText(review.body);
   if (verdict === 'QUESTION') return { action: 'question', text, reviewEntry: review };
-  // The review job decides alone, so its check and the merge always agree: nits alone fail a review once, and the
-  // job passes the next one with the nits left (review-pr.mjs, nitsWereSentBack).
+  // The review job decides alone, so its check and the merge always agree: only a critical finding fails a review;
+  // nits stay written in the PR (review-pr.mjs, nitsStop false).
   if (verdict !== 'PASS') return { action: 'fix', review: text, failed: failedChecks(checks), reviewEntry: review };
   const ci = checksVerdict(checks, { emptyIs: 'pass' });
   if (ci === 'pending') return late ? { action: 'ask', why: 'CI не свърши', reviewEntry: review } : { action: 'wait', reviewEntry: review };
