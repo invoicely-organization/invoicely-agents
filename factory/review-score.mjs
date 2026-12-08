@@ -83,12 +83,11 @@ export function verdictOf(text) {
 export const findingLevel = (line) => parseFinding(line)?.level ?? null;
 
 // How many findings of each level the review's text has.
-export function countFindings(text, dimension = undefined) {
+export function countFindings(text) {
   const counts = { critical: 0, nitNow: 0, nit: 0, suggestion: 0 };
   for (const line of (text ?? '').split('\n')) {
     const found = parseFinding(line);
-    // With a dimension given, only its findings; null asks for the findings that name none.
-    if (found && (dimension === undefined || found.dimension === dimension)) counts[found.level] += 1;
+    if (found) counts[found.level] += 1;
   }
   return counts;
 }

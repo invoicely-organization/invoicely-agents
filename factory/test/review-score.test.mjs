@@ -212,7 +212,6 @@ test('the review body is the head line with the score and the counts, then the r
   assert.equal(lines[0].endsWith(`спиращи: ${s.counts.critical}, дребни: ${s.counts.nitNow + s.counts.nit}`), true);
   assert.ok(!body.includes('| Измерение |'));
   assert.equal(lines[2], DIM_REVIEW.split('\n')[0]);
-  assert.deepEqual(countFindings(DIM_REVIEW, 'design'), { critical: 0, nitNow: 1, nit: 1, suggestion: 0 });
   // a review that did not finish has only its head line, without a score
   assert.ok(!reviewBody({ verdict: 'LIMIT', text: 'x', costUsd: 0, sha: 'abc' }).includes('оценка'));
 });

@@ -43,7 +43,7 @@ export function designScreens(text) {
 
 // The check's answer, read with the review's own parser and score: the verdict (PASS or FAIL), the score, the finding
 // lines and the pictures. null when the text is not an answer (no verdict line and no finding). `rounds`: the design
-// rounds the task already had; as in the review, nits alone send the work back once.
+// rounds the task already had; here, unlike the review of CI, nits alone send the work back once.
 export function designResult(text, { rounds = 0 } = {}) {
   const body = String(text ?? '');
   const said = verdictOf(body);
