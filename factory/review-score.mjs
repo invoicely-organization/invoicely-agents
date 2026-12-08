@@ -115,7 +115,7 @@ export function scoredVerdict({ reviewerVerdict, text, weights = REVIEW_SCORE, n
   const score = reviewScore(counts, weights);
   if (reviewerVerdict === 'QUESTION' && counts.critical === 0) return { verdict: 'QUESTION', score, counts };
   const pass = counts.critical === 0 && (!nitsStop || score >= weights.threshold || nitsSentBack);
-  return { verdict: pass ? 'PASS' : 'FAIL', score, counts, nitsAccepted: nitsStop && pass && score < weights.threshold };
+  return { verdict: pass ? 'PASS' : 'FAIL', score, counts };
 }
 
 // The criteria the reviewer marked "не": "К3. <criterion> - не - <where>".

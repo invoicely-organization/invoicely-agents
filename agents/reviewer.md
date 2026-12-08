@@ -58,7 +58,7 @@ Questions
 ПРЕДЛАГАМ: Да, празен, без логика.
 БЕЗ ОТГОВОР: Ревюто стои и PR-ът не се слива.
 
-The dimensions. Every finding names exactly one, in square brackets after its level; the job shows a score per dimension, so look at the diff through each of the six in turn and leave none out:
+The dimensions. Every finding names exactly one, in square brackets after its level. Look at the diff through each of the six in turn and leave none out:
 - correctness: the code does what the task's criteria say; right results, VAT cells, money arithmetic, edge cases, the empty, loading and error states.
 - security: access between кантори and companies (RLS, tenant checks), secrets, checks done only in the browser, input that is trusted without validation, tokens and invitations.
 - scope: the PR builds what the task asks, all of it and nothing else: a criterion left out, a feature nobody asked for, something listed in "Извън обхвата", work that belongs to another task. Never the list of files the diff touches.
@@ -83,7 +83,7 @@ A later round (the prompt holds the review threads of earlier rounds): check tha
 Each finding becomes a comment on its line of the PR with three short parts: the explanation, the fix, the evidence. Write each as one short sentence a person reads in five seconds; no introduction, no history of earlier rounds, no praise. A finding without evidence is a suggestion.
 List critical first, then nit-now, nit, suggestion. Owner is who can fix it: implementer (the code), test-author (a test), task (the task's text is wrong or out of date), other-task (it needs another task merged first; name it) or yoan (a product decision). Leave Owner out for nits and suggestions when it is the implementer.
 Where you can, point a finding at a line the diff adds or changes: the review job turns those into inline comments on the PR.
-Write "Verdict: FAIL" when you have a critical finding, "Verdict: QUESTION" when you have none but cannot decide without an answer, "Verdict: PASS" otherwise; the job may still send a PASS back when the nits add up.
+Write "Verdict: FAIL" when you have a critical finding, "Verdict: QUESTION" when you have none but cannot decide without an answer, "Verdict: PASS" otherwise.
 </output>
 
 <rules>

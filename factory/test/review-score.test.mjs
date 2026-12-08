@@ -121,7 +121,7 @@ test('a first review with nits only passes with them, says how many in its head 
 
 test('in the review job of CI nits never send a PR back: a first review with nits only passes, a critical still fails', () => {
   const nits = scoredVerdict({ reviewerVerdict: 'PASS', text: FOUR_NITS, nitsStop: false });
-  assert.deepEqual({ verdict: nits.verdict, score: nits.score, nitsAccepted: nits.nitsAccepted }, { verdict: 'PASS', score: 0.8, nitsAccepted: false });
+  assert.deepEqual({ verdict: nits.verdict, score: nits.score }, { verdict: 'PASS', score: 0.8 });
   const nitNow = scoredVerdict({ reviewerVerdict: 'PASS', text: 'Findings\n- nit-now a.ts:1 - x\n- nit-now a.ts:2 - y\n- nit a.ts:3 - z', nitsStop: false });
   assert.equal(nitNow.verdict, 'PASS');
   const critical = scoredVerdict({ reviewerVerdict: 'PASS', text: 'Findings\n- critical [code-quality] a.ts:1 - повторение', nitsStop: false });
@@ -213,8 +213,8 @@ test('the review body is the head line with the score and the counts, then the r
   assert.ok(!body.includes('| Измерение |'));
   assert.equal(lines[2], DIM_REVIEW.split('\n')[0]);
   assert.deepEqual(countFindings(DIM_REVIEW, 'design'), { critical: 0, nitNow: 1, nit: 1, suggestion: 0 });
-  // a review that did not finish has no table
-  assert.ok(!reviewBody({ verdict: 'LIMIT', text: 'x', costUsd: 0, sha: 'abc' }).includes('Измерение'));
+  // a review that did not finish has only its head line, without a score
+  assert.ok(!reviewBody({ verdict: 'LIMIT', text: 'x', costUsd: 0, sha: 'abc' }).includes('оценка'));
 });
 
 test('the reviewer is told the six dimensions, that every finding names one, and that scope is never the list of files', () => {
