@@ -11,8 +11,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isLimitText, nitsWereSentBack } from '../factory/lib.mjs';
-import { dimensionTable, findingComment, parseFinding, scoredVerdict, scoreText, verdictOf } from '../factory/review-score.mjs';
+import { isLimitText } from '../factory/lib.mjs';
+import { findingComment, parseFinding, scoredVerdict, scoreText, verdictOf } from '../factory/review-score.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MAX_DIFF = 200 * 1024;
@@ -66,7 +66,7 @@ export function inlineComments(text, lines) {
 export function threadsSection(threads) {
   if (!threads?.length) return '';
   return [
-    "The review threads of earlier rounds, with the runner's answers in them (\"Поправено в <sha>: ...\" or \"Не е поправено: ...\"). Check each answer against the diff. When a fix is not right, or a reason for not fixing does not hold, give the finding again at the thread's path:line, saying why: it goes into the same thread and the runner reopens it for the implementer.",
+    "The review threads of earlier rounds, with the runner's answers in them (\"Поправено в <sha>: ...\" or \"Не е поправено: ...\"). Check each answer against the diff. When a fix is not right, or a reason for not fixing does not hold, give the finding again at the thread's path:line, saying why: it goes into the same thread. This is a later round: besides those, report only critical findings; add no new nit-now, nit or suggestion, on old code or on the fixes.",
     ...threads.map((t) => [
       `<thread path="${t.path}" line="${t.line ?? ''}" ${t.isResolved ? 'resolved' : 'open'}>`,
       ...(t.comments?.nodes ?? []).map((c) => `${c.author?.login ?? '?'}: ${String(c.body ?? '').trim()}`),
@@ -97,16 +97,15 @@ const HEADS = {
 };
 
 // The reviewer's text may quote the PR, so it never carries an HTML comment: only the job's own marker, last, does.
-// With a score (a review that finished), the head line carries it and the marker carries the counts the runner reads.
-export function reviewBody({ verdict, text, costUsd, sha, score = null, counts = null, nitsAccepted = false }) {
+// With a score (a review that finished), the head line carries it and the counts, and the marker carries them for a
+// session that reads the review. The body is the head line and the reviewer's short text (Yoan, 08.12.2026: "ревюъра
+// трябва да дава много по-малко текст"): no table of the six dimensions, each finding names its own.
+export function reviewBody({ verdict, text, costUsd, sha, score = null, counts = null }) {
   const head = HEADS[verdict] ?? HEADS.ERROR;
-  // Nits alone send a PR back once; the second time they are accepted and the head line says so.
-  const accepted = nitsAccepted ? ' (дребните бележки са приети след един кръг поправки)' : '';
-  const scored = score === null ? '' : ` score=${score.toFixed(2)} critical=${counts?.critical ?? 0} nitnow=${counts?.nitNow ?? 0} nit=${counts?.nit ?? 0} suggestion=${counts?.suggestion ?? 0}`;
+  const c = { critical: counts?.critical ?? 0, nitNow: counts?.nitNow ?? 0, nit: counts?.nit ?? 0, suggestion: counts?.suggestion ?? 0 };
+  const scored = score === null ? '' : ` score=${score.toFixed(2)} critical=${c.critical} nitnow=${c.nitNow} nit=${c.nit} suggestion=${c.suggestion}`;
   return [
-    score === null ? head : `${head} · оценка ${scoreText(score)}${accepted}`, '',
-    // The six dimensions with their scores, for a reader who opens only the top of the review.
-    ...(score === null ? [] : [dimensionTable(text, { counts: counts ?? undefined }), '']),
+    score === null ? head : `${head} · оценка ${scoreText(score)} · спиращи: ${c.critical}, дребни: ${c.nitNow + c.nit}`, '',
     (text ?? '').replace(/<!--|-->/g, '').slice(0, 60000), '',
     `<sub>Цена на прегледа: $${costUsd.toFixed(2)} по API цена (дял от лимита на Max).</sub>`,
     `<!-- invoicely-review verdict=${verdict} sha=${sha} cost=${costUsd.toFixed(4)}${scored} -->`,
@@ -174,20 +173,11 @@ function main([pr, baseSha, headArg]) {
   // The reviewer names the findings; the verdict and the score follow from them (factory/review-score.mjs).
   const said = verdictOfRun({ isError: Boolean(result.is_error), text });
   const finished = ['PASS', 'FAIL', 'QUESTION'].includes(said);
-  // Nits alone send a PR back once: an earlier review of this PR that failed for nits only lets this one pass with them.
-  let earlier = [];
-  try {
-    earlier = sh('gh', ['api', '--paginate', `repos/${repo}/pulls/${pr}/reviews?per_page=100`, '--jq', '.[] | {user: {login: .user.login}, body}'])
-      .split('\n').filter(Boolean).map((line) => JSON.parse(line));
-  } catch (error) {
-    // Without them a PR with nits goes back every round: the job's summary says why.
-    earlier = [];
-    summary(`review: earlier reviews unreadable, nits are judged as on a first review: ${String(error?.message ?? error).split('\n')[0]}`);
-  }
-  const scored = finished ? scoredVerdict({ reviewerVerdict: said, text, nitsSentBack: nitsWereSentBack(earlier, head) }) : null;
+  // Only a critical finding sends a PR back; nits stay written in the PR (review-score.mjs, nitsStop).
+  const scored = finished ? scoredVerdict({ reviewerVerdict: said, text, nitsStop: false }) : null;
   const verdict = scored?.verdict ?? said;
   const costUsd = Number(result.total_cost_usd ?? 0);
-  const body = reviewBody({ verdict, text: finished ? text : text.slice(0, 2000), costUsd, sha: head, score: scored?.score ?? null, counts: scored?.counts ?? null, nitsAccepted: scored?.nitsAccepted ?? false });
+  const body = reviewBody({ verdict, text: finished ? text : text.slice(0, 2000), costUsd, sha: head, score: scored?.score ?? null, counts: scored?.counts ?? null });
   const all = ['FAIL', 'QUESTION', 'PASS'].includes(verdict) ? inlineComments(text, commentableLines(diff)) : [];
   const { replies, comments } = threadReplies(all, threads);
   const post = (withComments) => {

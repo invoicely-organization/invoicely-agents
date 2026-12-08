@@ -23,11 +23,8 @@ const LEVEL = Object.freeze({
 const FINDING = /^\s*-\s+(critical|blocking|nit-now|nit|warning|suggestion|info)(?![\w-])\s*(?:\[([a-z-]+)\]\s*)?(.*)$/i;
 
 // The six dimensions of a review (Yoan, 01.12.2026). Every finding names one, in square brackets after its level:
-// "- critical [security] path/file.ts:12 - ...". The body of the review shows a score and the findings per dimension.
+// "- critical [security] path/file.ts:12 - ...".
 export const DIMENSIONS = Object.freeze(['correctness', 'security', 'scope', 'code-quality', 'test-quality', 'design']);
-const DIMENSION_NAMES = Object.freeze({
-  correctness: 'Вярност', security: 'Сигурност', scope: 'Обхват', 'code-quality': 'Качество на кода', 'test-quality': 'Качество на тестовете', design: 'Дизайн',
-});
 const WHERE = /^([^\s:]+):(\d+)\s+[-–]\s+(.+)$/;
 
 // A finding line taken apart, or null when the line is not a finding: the word as written, its level by today's names
@@ -86,12 +83,11 @@ export function verdictOf(text) {
 export const findingLevel = (line) => parseFinding(line)?.level ?? null;
 
 // How many findings of each level the review's text has.
-export function countFindings(text, dimension = undefined) {
+export function countFindings(text) {
   const counts = { critical: 0, nitNow: 0, nit: 0, suggestion: 0 };
   for (const line of (text ?? '').split('\n')) {
     const found = parseFinding(line);
-    // With a dimension given, only its findings; null asks for the findings that name none.
-    if (found && (dimension === undefined || found.dimension === dimension)) counts[found.level] += 1;
+    if (found) counts[found.level] += 1;
   }
   return counts;
 }
@@ -104,9 +100,12 @@ export function reviewScore(counts, weights = REVIEW_SCORE) {
 }
 
 // The verdict the job writes: the reviewer's QUESTION stays when nothing is critical; otherwise PASS needs no critical
-// finding and a score at or over the threshold. Nits alone send a PR back once: with nitsSentBack (an earlier review
-// of this PR already failed for nits only) the nits left are accepted and stay written in the PR.
-export function scoredVerdict({ reviewerVerdict, text, weights = REVIEW_SCORE, nitsSentBack = false }) {
+// finding. In the review job of CI (nitsStop false; Yoan, 08.12.2026) nits never send a PR back: on 08.12.2026 a PR
+// with two nit-now and no critical finding failed, and the fix cost one more push and 17 minutes of CI; the nits stay
+// written in the PR and are fixed in the next push or at the end of the flow. Elsewhere (nitsStop true) nits send a
+// PR back once when they pull the score under the threshold: with nitsSentBack (an earlier review already failed for
+// nits only) the nits left are accepted.
+export function scoredVerdict({ reviewerVerdict, text, weights = REVIEW_SCORE, nitsSentBack = false, nitsStop = true }) {
   const counts = countFindings(text);
   // A wrong PASS is merged into main, so two cases count as one critical finding even when no finding line says so:
   // a criterion marked "не", and a reviewer that wrote FAIL without a single finding the job could read.
@@ -114,37 +113,13 @@ export function scoredVerdict({ reviewerVerdict, text, weights = REVIEW_SCORE, n
   if (counts.critical === 0 && (unmetCriteria(text) > 0 || (reviewerVerdict === 'FAIL' && found === 0))) counts.critical = 1;
   const score = reviewScore(counts, weights);
   if (reviewerVerdict === 'QUESTION' && counts.critical === 0) return { verdict: 'QUESTION', score, counts };
-  const pass = counts.critical === 0 && (score >= weights.threshold || nitsSentBack);
-  return { verdict: pass ? 'PASS' : 'FAIL', score, counts, nitsAccepted: pass && score < weights.threshold };
+  const pass = counts.critical === 0 && (!nitsStop || score >= weights.threshold || nitsSentBack);
+  return { verdict: pass ? 'PASS' : 'FAIL', score, counts };
 }
 
 // The criteria the reviewer marked "не": "К3. <criterion> - не - <where>".
 export function unmetCriteria(text) {
   return (text ?? '').split('\n').filter((line) => /^\s*К\d+\..*\s-\s+не\s+-\s/.test(line)).length;
-}
-
-// The findings and the score of each dimension: 1 with no finding, less by the same weights as the whole review.
-export function dimensionScores(text, weights = REVIEW_SCORE) {
-  return DIMENSIONS.map((dimension) => {
-    const counts = countFindings(text, dimension);
-    return { dimension, counts, score: reviewScore(counts, weights) };
-  });
-}
-
-// The table the review's body shows under its head line, in Bulgarian. `counts` are the review's own counts, as
-// scoredVerdict gave them: whatever they hold beyond the six rows (a finding that names no dimension, the critical
-// the job adds for a criterion marked "не") gets a row "Без измерение", so the rows always add up to the score.
-export function dimensionTable(text, { counts = countFindings(text), weights = REVIEW_SCORE } = {}) {
-  const LEVELS = [['critical', 'critical'], ['nitNow', 'nit-now'], ['nit', 'nit'], ['suggestion', 'suggestion']];
-  const words = (c) => LEVELS.filter(([key]) => c[key] > 0).map(([key, word]) => `${c[key]} ${word}`).join(', ') || 'няма';
-  const row = (name, c) => `| ${name} | ${scoreText(reviewScore(c, weights))} | ${words(c)} |`;
-  const rows = dimensionScores(text, weights);
-  const outside = Object.fromEntries(LEVELS.map(([key]) => [key, Math.max(0, (counts[key] ?? 0) - rows.reduce((sum, r) => sum + r.counts[key], 0))]));
-  return [
-    '| Измерение | Оценка | Бележки |', '| --- | --- | --- |',
-    ...rows.map((r) => row(`${DIMENSION_NAMES[r.dimension]} (${r.dimension})`, r.counts)),
-    ...(LEVELS.some(([key]) => outside[key] > 0) ? [row('Без измерение', outside)] : []),
-  ].join('\n');
 }
 
 // "0,92" for texts in Bulgarian.
