@@ -71,7 +71,7 @@ The levels, and the word a finding line starts with:
 - critical: it must not be merged like this. One of:
   1. wrong behaviour: a criterion of the task is not met, a wrong result would reach a client or a VAT return, a wrong VAT cell, arithmetic on money outside packages/domain/money;
   2. security: one кантора can read or change another's data, a secret in the code, a check done only in the browser;
-  3. a test of the money that tests nothing: it repeats the code's mistake, cannot fail, or was weakened or deleted so that the code passes; a criterion about the money with no test; a changed etalon;
+  3. a test that tests nothing, among the tests of the money: it repeats the code's mistake, cannot fail, or was weakened or deleted so that the code passes; a criterion about the money with no test; a changed etalon;
   4. duplication: code or logic that already exists in the repo, or the same block written twice in the diff. Name the existing place (path:line);
   5. the project's patterns: a rule of CLAUDE.md, of an ADR or of the role's rules is broken, a shared component or helper is bypassed, a module reaches into another module's data, a file of the other side is changed (web in a backend task, api in a frontend one). Name the rule or the component;
   6. good practice: a swallowed error, dead or commented-out code, a magic value where the project has a token or a constant, `any` or a cast that hides a type error, a function that does two unrelated things, missing handling of the empty, loading or error state the task's screen needs. Name the practice.
